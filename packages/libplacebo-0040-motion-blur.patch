@@ -4,9 +4,10 @@ Date: Fri, 13 Nov 2026 12:00:00 -0500
 Subject: [PATCH] renderer: add current/previous display-linear response mixing
 
 diff --git a/src/renderer.c b/src/renderer.c
+index f217047..7dd5e9e 100644
 --- a/src/renderer.c
 +++ b/src/renderer.c
-@@ -98,6 +98,7 @@
+@@ -98,6 +98,7 @@ struct pl_renderer_t {
      // Frame cache (for frame mixing / interpolation)
      PL_ARRAY(struct cached_frame) frames;
      PL_ARRAY(pl_tex) frame_fbos;
@@ -14,7 +15,7 @@ diff --git a/src/renderer.c b/src/renderer.c
      // Causal diagnostics own all GPU/readback state. They must never share
      // the live tone-map state, even when peak detection is enabled.
      pl_shader_obj causal_state;
-@@ -181,6 +182,7 @@
+@@ -181,6 +182,7 @@ void pl_renderer_destroy(pl_renderer *p_rr)
      pl_tex_destroy(rr->gpu, &rr->causal_linear_tex);
      pl_tex_destroy(rr->gpu, &rr->causal_proxy_tex);
      pl_tex_destroy(rr->gpu, &rr->hlg_measure_tex);
@@ -22,7 +23,7 @@ diff --git a/src/renderer.c b/src/renderer.c
      pcurve_destroy(rr->gpu, &rr->p_curve_state);
  
      // Free all shader resource objects
-@@ -4677,9 +4679,10 @@
+@@ -4677,9 +4679,10 @@ static struct params_info render_params_info(const struct pl_render_params *para
  
  #define MAX_MIX_FRAMES 16
  
@@ -36,22 +37,19 @@ diff --git a/src/renderer.c b/src/renderer.c
  {
      if (!images->num_frames)
          return pl_render_image(rr, NULL, ptarget, params);
-@@ -4693,7 +4696,13 @@
+@@ -4693,6 +4696,11 @@ bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
      for (int i = 0; i < images->num_frames - 1; i++)
          require(images->timestamps[i] <= images->timestamps[i+1]);
  
--    const struct pl_frame *refimg = pl_frame_mix_nearest(images);
 +    bool motion_blur = motion_blur_previous_weight >= 0.0f;
 +    if (motion_blur) {
 +        require(images->num_frames == 2);
 +        require(isfinite(motion_blur_previous_weight) && motion_blur_previous_weight <= 1.0f);
 +    }
-+    const struct pl_frame *refimg = motion_blur ? images->frames[1]
-+                                      : pl_frame_mix_nearest(images);
+     const struct pl_frame *refimg = pl_frame_mix_nearest(images);
      struct pass_state pass = {
          .rr = rr,
-         .params = params,
-@@ -4742,7 +4751,7 @@
+@@ -4742,7 +4750,7 @@ bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
      }
  
      // Traverse the input frames and determine/prepare the ones we need
@@ -60,7 +58,7 @@ diff --git a/src/renderer.c b/src/renderer.c
  retry:
      for (int i = 0; i < images->num_frames; i++) {
          uint64_t sig = images->signatures[i];
-@@ -4758,7 +4767,9 @@
+@@ -4758,7 +4766,9 @@ retry:
          }
  
          float weight;
@@ -71,7 +69,7 @@ diff --git a/src/renderer.c b/src/renderer.c
  
              // Only render the refimg, ignore others
              if (img == refimg) {
-@@ -4820,7 +4831,7 @@
+@@ -4820,7 +4830,7 @@ retry:
          // also exclude the reference image from this optimization to ensure
          // that we always have at least one frame.
          const float cutoff = 1e-3;
@@ -80,7 +78,7 @@ diff --git a/src/renderer.c b/src/renderer.c
              PL_TRACE(rr, "   -> Skipping: weight (%f) below threshold (%f)",
                       weight, cutoff);
              continue;
-@@ -4987,6 +4998,41 @@
+@@ -4987,6 +4997,41 @@ inter_pass_error:
          goto retry;
      }
  
@@ -122,34 +120,34 @@ diff --git a/src/renderer.c b/src/renderer.c
      // Sample and mix the output color
      pass_begin_frame(&pass);
      pass.info.count = fidx;
-@@ -5012,6 +5058,12 @@
-     if (mixing) {
-         mix_csp.transfer = PL_COLOR_TRC_LINEAR;
+@@ -5014,6 +5059,12 @@ inter_pass_error:
          GLSL("vec4 mix_color = vec4(0.0); \n");
-+    }
-+
+     }
+ 
 +    if (motion_blur_guard) {
 +        ident_t mask = sh_bind(sh, rr->motion_blur_cut_tex, PL_TEX_ADDRESS_CLAMP,
 +                              PL_TEX_SAMPLE_NEAREST, "motion_blur_cut", NULL, NULL, NULL);
 +        GLSL("float motion_blur_cut = textureLod("$", vec2(0.5), 0.0).r;\n", mask);
-     }
- 
++    }
++
      int comps = 0;
-@@ -5047,7 +5099,12 @@
+     for (int i = 0; i < fidx; i++) {
+         const struct pl_tex_params *tpars = &frames[i].tex->params;
+@@ -5047,7 +5098,12 @@ inter_pass_error:
  
          if (mixing) {
              float weight = weights[i] / wsum;
 -            GLSL("mix_color += vec4("$") * color; \n", SH_FLOAT_DYN(weight));
 +            if (motion_blur_guard) {
 +                GLSL("mix_color += mix("$", "$", motion_blur_cut) * color; \n",
-+                     SH_FLOAT_DYN(weight), SH_FLOAT(i == 1 ? 1.0f : 0.0f));
++                     SH_FLOAT_DYN(weight), SH_FLOAT(images->frames[i] == refimg ? 1.0f : 0.0f));
 +            } else {
 +                GLSL("mix_color += vec4("$") * color; \n", SH_FLOAT_DYN(weight));
 +            }
          }
          comps = PL_MAX(comps, frames[i].comps);
      }
-@@ -5096,6 +5153,21 @@
+@@ -5096,6 +5152,21 @@ error: // for parameter validation failures
      return false;
  }
  
@@ -172,15 +170,16 @@ diff --git a/src/renderer.c b/src/renderer.c
                           struct pl_frame *target, struct pl_frame *out_ref)
  {
 diff --git a/src/include/libplacebo/renderer.h b/src/include/libplacebo/renderer.h
+index 6047f88..adfbd9b 100644
 --- a/src/include/libplacebo/renderer.h
 +++ b/src/include/libplacebo/renderer.h
-@@ -913,6 +913,15 @@
+@@ -913,6 +913,15 @@ PL_API bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *image
                                  const struct pl_frame *target,
                                  const struct pl_render_params *params);
  
-+// mpv-ht display response mixing. Exactly two images, previous then current; the
-+// current image is the reference and fallback. Mix in display-linear light,
-+// with a conservative GPU scene-change guard. No existing struct ABI changes.
++// mpv-ht display response mixing. Supply two images in chronological order.
++// The image nearest the presentation time is the reference and cut fallback,
++// and the weight is the earlier image share in display-linear light.
 +PL_API bool pl_render_image_mix_response(pl_renderer rr,
 +                                    const struct pl_frame_mix *images,
 +                                    const struct pl_frame *target,
