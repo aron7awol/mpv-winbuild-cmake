@@ -133,7 +133,7 @@ index b14006d..d13fe66 100644
      char precision[VO_RENDER_FORMAT_NAME_MAX];
      char internal[VO_RENDER_FORMAT_CHAIN_MAX];
 diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
-index 6e92ab2..fa4f2f0 100644
+index 6e92ab2..8a63da8 100644
 --- a/video/out/vo_gpu_next.c
 +++ b/video/out/vo_gpu_next.c
 @@ -204,6 +204,11 @@ struct priv {
@@ -148,18 +148,17 @@ index 6e92ab2..fa4f2f0 100644
      uint64_t osd_sync;
      double last_pts;
      bool is_interpolated;
-@@ -292,6 +297,10 @@ struct gl_next_opts {
+@@ -292,6 +297,9 @@ struct gl_next_opts {
      float background_blur_radius;
      float corner_rounding;
      bool inter_preserve;
 +    int motion_blur_strength;
 +    int motion_blur_second;
 +    int motion_blur_mode;
-+    int motion_blur_algorithm;
      struct user_lut lut;
      struct user_lut image_lut;
      struct user_lut target_lut;
-@@ -367,6 +376,12 @@ const struct m_sub_options gl_next_conf = {
+@@ -367,6 +375,11 @@ const struct m_sub_options gl_next_conf = {
          {"background-blur-radius", OPT_FLOAT(background_blur_radius)},
          {"corner-rounding", OPT_FLOAT(corner_rounding), M_RANGE(0, 1)},
          {"interpolation-preserve", OPT_BOOL(inter_preserve)},
@@ -167,12 +166,11 @@ index 6e92ab2..fa4f2f0 100644
 +        {"motion-blur-mode", OPT_CHOICE(motion_blur_mode,
 +            {"single", 0}, {"two", 1}, {"smooth", 2}, {"decay", 3}, {"midhold", 4},
 +            {"midtrail", 5}, {"midhalf", 6}, {"middecay", 7}, {"twomid", 8}, {"handoff", 9}, {"quarter", 10})},
-+        {"motion-blur-algorithm", OPT_CHOICE(motion_blur_algorithm, {"block", 0}, {"dense", 1})},
 +        {"motion-blur-second", OPT_INT(motion_blur_second), M_RANGE(0, 100)},
          {"lut", OPT_STRING(lut.opt), .flags = M_OPT_FILE},
          {"lut-type", OPT_CHOICE_C(lut.type, lut_types)},
          {"image-lut", OPT_STRING(image_lut.opt), .flags = M_OPT_FILE},
-@@ -415,6 +430,7 @@ const struct m_sub_options gl_next_conf = {
+@@ -415,6 +428,7 @@ const struct m_sub_options gl_next_conf = {
  };
  
  #include "analyzer_async_bridge.h"
@@ -180,7 +178,7 @@ index 6e92ab2..fa4f2f0 100644
  
  static pl_buf get_dr_buf(struct priv *p, const uint8_t *ptr)
  {
-@@ -2869,15 +2885,36 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -2869,15 +2883,36 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      const struct gl_video_opts *opts = p->opts_cache->opts;
      bool will_redraw = frame->display_synced && frame->num_vsyncs > 1;
      bool cache_frame = will_redraw || frame->still || p->paused;
@@ -220,7 +218,7 @@ index 6e92ab2..fa4f2f0 100644
  
      if (frame->current && frame->current->params.vflip) {
          pl_matrix2x2 m = { .m = {{1, 0}, {0, -1}}, };
-@@ -3206,7 +3243,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3206,7 +3241,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      }
      stats_time_start(p->stats, "osd-update");
      update_overlays(vo, p->osd_res,
@@ -229,7 +227,7 @@ index 6e92ab2..fa4f2f0 100644
                      PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
                      frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
      stats_time_end(p->stats, "osd-update");
-@@ -3231,10 +3268,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3231,10 +3266,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
          // Update queue state
          struct pl_queue_params qparams = *pl_queue_params(
              .pts = frame->current->pts + pts_offset,
@@ -244,7 +242,7 @@ index 6e92ab2..fa4f2f0 100644
              .drift_compensation = 0,
          );
  
-@@ -3316,7 +3355,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3316,7 +3353,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
              } else {
                  apply_crop(image, src, vo->params->w, vo->params->h);
              }
@@ -253,7 +251,7 @@ index 6e92ab2..fa4f2f0 100644
                  if (frame->redraw)
                      p->osd_sync++;
                  if (fp->osd_sync < p->osd_sync) {
-@@ -3406,10 +3445,81 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3406,10 +3443,80 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      analyzer_xy_prepare(p,&target,
          libass_overlay_color(p,&(struct sub_bitmaps){0},frame->current,get_ref_luma(p)));
  
@@ -274,7 +272,7 @@ index 6e92ab2..fa4f2f0 100644
 +            if (fp->causal_scene_tag == frame->frame_id) prev = i;
 +            if (fp->causal_scene_tag == frame->frame_id + 2) next = i;
 +        }
-+        if (p->next_opts->motion_blur_algorithm && mode >= 4 && cur >= 0)
++        if (mode >= 4 && cur >= 0)
 +            pl_motion_prefetch(p->rr,&mix,cur,(int)fabs(target.crop.x1-target.crop.x0),
 +                               (int)fabs(target.crop.y1-target.crop.y0));
 +        double dt = frame->ideal_frame_vsync_duration;
@@ -322,8 +320,7 @@ index 6e92ab2..fa4f2f0 100644
 +    bool render_ok = midpoint_weight > 0
 +        ? pl_render_image_mix_transition(p->rr, &mix, &target, &params, previous_weight,
 +                                       midpoint_weight, 6.0, &midpoint_used,
-+                                       (mode == 10 ? PL_MOTION_FIVE_POSITION : 0) |
-+                                       (p->next_opts->motion_blur_algorithm ? PL_MOTION_DENSE : 0))
++                                       mode == 10)
 +        : motion_blur_weight >= 0
 +        ? pl_render_image_mix_response(p->rr, &mix, &target, &params, motion_blur_weight)
 +        : pl_render_image_mix(p->rr, &mix, &target, &params);
@@ -336,7 +333,7 @@ index 6e92ab2..fa4f2f0 100644
      stats_time_end(p->stats, "render");
      struct vo_tone_curve curve = {
          .enabled = p->next_opts->analyzer_tone_curve,
-@@ -4086,8 +4196,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4086,8 +4193,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
          resize(vo);
          return VO_TRUE;
      case VOCTRL_PAUSE:
@@ -349,7 +346,7 @@ index 6e92ab2..fa4f2f0 100644
          p->paused = true;
          return VO_TRUE;
      case VOCTRL_RESUME:
-@@ -4137,6 +4250,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4137,6 +4247,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
          return true;
      }
  
@@ -360,7 +357,7 @@ index 6e92ab2..fa4f2f0 100644
      case VOCTRL_GET_RENDER_FORMATS: {
          struct voctrl_render_formats *out = data;
          pl_fmt formats[4] = {0};
-@@ -4956,7 +5073,9 @@ static void update_render_options(struct vo *vo)
+@@ -4956,7 +5070,9 @@ static void update_render_options(struct vo *vo)
      // asynchronous frame analysis. With detection disabled, preserve mpv's
      // original current-plus-one-future-frame baseline. Temporal interpolation
      // may already require a wider decoder queue in either mode.
