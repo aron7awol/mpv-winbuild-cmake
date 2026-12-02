@@ -1,37 +1,143 @@
-From 83cb9e5793062170cdfad7f23bd0be6bdf8d9ad5 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Aaron <aaronmedeiros@gmail.com>
 Date: Tue, 1 Dec 2026 20:15:58 -0500
-Subject: [PATCH] Select optical flow algorithm and artifact fallback during
- playback
+Subject: [PATCH] Support selectable interpolation, fallback and per-refresh recipes
 
----
- video/out/vo_gpu_next.c | 7 +++++++
- 1 file changed, 7 insertions(+)
-
+diff --git a/video/out/motion_recipe.h b/video/out/motion_recipe.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd9939ced0c23a6ffb0337e1e9764f07bcd391ed
+--- /dev/null
++++ b/video/out/motion_recipe.h
+@@ -0,0 +1,74 @@
++// Display-clock blend recipes. A row holds relative weights at times 0, 1/4,
++// 1/2, 3/4 and 1 between the two source frames, in display-linear light.
++#ifndef MP_MOTION_RECIPE_H
++#define MP_MOTION_RECIPE_H
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++
++struct motion_step { float w[5]; bool forward; };
++struct motion_rule {
++    int hz, parity, hold, count;
++    struct motion_step steps[32];
++};
++struct motion_recipe { int count; bool interpolates, quarters; struct motion_rule rules[8]; };
++
++static inline bool motion_recipe_parse(const char *s, struct motion_recipe *out)
++{
++    *out = (struct motion_recipe){0};
++    if (!s || !*s) return true;
++    do {
++        if (out->count == 8) return false;
++        struct motion_rule *r = &out->rules[out->count++];
++        if (!strncmp(s, "120", 3)) { r->hz = 120; s += 3; }
++        else if (!strncmp(s, "60", 2)) { r->hz = 60; s += 2; }
++        else return false;
++        r->parity = -1;
++        if (*s == 'e' || *s == 'o' || *s == 'a') {
++            r->parity = *s == 'a' ? -1 : *s == 'o';
++            s++;
++            if (*s < '1' || *s > '9') return false;
++            r->hold = *s++ - '0';
++        }
++        if (*s++ != ':') return false;
++        do {
++            if (r->count == 32) return false;
++            struct motion_step *step = &r->steps[r->count++];
++            if (*s == '>') { step->forward = true; s++; }
++            double values[5], sum = 0;
++            int n = 0;
++            do {
++                if (n == 5 || *s < '0' || *s > '9') return false;
++                char *end;
++                double x = strtod(s, &end);
++                if (!isfinite(x) || x < 0 || x > 1000000) return false;
++                values[n++] = x; sum += x; s = end;
++                if (*s != '/') break;
++                s++;
++            } while (true);
++            if ((n != 3 && n != 5) || !sum) return false;
++            for (int i = 0; i < n; i++)
++                step->w[n == 3 ? i*2 : i] = values[i] / sum;
++            out->quarters |= step->w[1] > 0 || step->w[3] > 0;
++            out->interpolates |= out->quarters || step->w[2] > 0;
++            if (*s != ',') break;
++            s++;
++        } while (true);
++        if (*s != '|') break;
++        s++;
++    } while (true);
++    return !*s;
++}
++
++static inline const struct motion_rule *motion_rule_for(const struct motion_recipe *recipe,
++                                                        int hz, int parity, int hold)
++{
++    for (int i = 0; i < recipe->count; i++) {
++        const struct motion_rule *r = &recipe->rules[i];
++        if (r->hz == hz && (r->parity < 0 || r->parity == parity) &&
++            (!r->hold || r->hold == hold)) return r;
++    }
++    return NULL;
++}
++#endif
 diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
-index 8a63da8d0..73f2965a2 100644
+index 8a63da8d0a35ce21a00bbda6892902cf7eb59b99..53da74ae09aba71861305ee4f478306918211d8e 100644
 --- a/video/out/vo_gpu_next.c
 +++ b/video/out/vo_gpu_next.c
-@@ -300,6 +300,8 @@ struct gl_next_opts {
+@@ -151,7 +151,10 @@ struct cache {
+     pl_cache cache;
+ };
+ 
++#include "motion_recipe.h"
++
+ struct priv {
++    struct motion_recipe recipe;
+     struct mp_log *log;
+     struct mpv_global *global;
+     struct stats_ctx *stats;
+@@ -300,6 +303,9 @@ struct gl_next_opts {
      int motion_blur_strength;
      int motion_blur_second;
      int motion_blur_mode;
++    char *motion_blur_recipe;
 +    int motion_blur_algorithm;
 +    bool motion_blur_fallback;
      struct user_lut lut;
      struct user_lut image_lut;
      struct user_lut target_lut;
-@@ -376,6 +378,9 @@ const struct m_sub_options gl_next_conf = {
+@@ -319,6 +325,12 @@ const struct m_opt_choice_alternatives lut_types[] = {
+ };
+ 
+ #define OPT_BASE_STRUCT struct gl_next_opts
++static OPT_STRING_VALIDATE_FUNC(validate_motion_recipe)
++{
++    struct motion_recipe recipe;
++    return motion_recipe_parse(*value, &recipe) ? 1 : M_OPT_INVALID;
++}
++
+ const struct m_sub_options gl_next_conf = {
+     .opts = (const struct m_option[]) {
+         {"sub-hdr-peak", OPT_CHOICE(sub_hdr_peak, {"auto", 0}, {"sdr", PL_COLOR_SDR_WHITE}),
+@@ -376,9 +388,14 @@ const struct m_sub_options gl_next_conf = {
          {"corner-rounding", OPT_FLOAT(corner_rounding), M_RANGE(0, 1)},
          {"interpolation-preserve", OPT_BOOL(inter_preserve)},
          {"motion-blur", OPT_INT(motion_blur_strength), M_RANGE(0, 100)},
 +        {"motion-blur-algorithm", OPT_CHOICE(motion_blur_algorithm,
-+            {"dis", PL_MOTION_DIS}, {"nvidia", PL_MOTION_NVIDIA}, {"rife", PL_MOTION_RIFE})},
++            {"dis", PL_MOTION_DIS}, {"nvidia", PL_MOTION_NVIDIA}, {"rife", PL_MOTION_RIFE}, {"amt", PL_MOTION_AMT}, {"flavr", PL_MOTION_FLAVR},
++            {"flavr384", PL_MOTION_FLAVR_384}, {"flavr512", PL_MOTION_FLAVR_512})},
 +        {"motion-blur-fallback", OPT_BOOL(motion_blur_fallback)},
++        {"motion-blur-recipe", OPT_STRING_VALIDATE(motion_blur_recipe, validate_motion_recipe)},
          {"motion-blur-mode", OPT_CHOICE(motion_blur_mode,
              {"single", 0}, {"two", 1}, {"smooth", 2}, {"decay", 3}, {"midhold", 4},
-             {"midtrail", 5}, {"midhalf", 6}, {"middecay", 7}, {"twomid", 8}, {"handoff", 9}, {"quarter", 10})},
-@@ -2885,6 +2890,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+-            {"midtrail", 5}, {"midhalf", 6}, {"middecay", 7}, {"twomid", 8}, {"handoff", 9}, {"quarter", 10})},
++            {"midtrail", 5}, {"midhalf", 6}, {"middecay", 7}, {"twomid", 8}, {"handoff", 9})},
+         {"motion-blur-second", OPT_INT(motion_blur_second), M_RANGE(0, 100)},
+         {"lut", OPT_STRING(lut.opt), .flags = M_OPT_FILE},
+         {"lut-type", OPT_CHOICE_C(lut.type, lut_types)},
+@@ -2885,9 +2902,15 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      bool cache_frame = will_redraw || frame->still || p->paused;
      double motion_blur_hz = frame->vsync_interval > 0 ? 1 / frame->vsync_interval : 0;
      double motion_blur_fps = frame->approx_duration > 0 ? 1 / frame->approx_duration : 0;
@@ -39,7 +145,95 @@ index 8a63da8d0..73f2965a2 100644
 +                        p->next_opts->motion_blur_fallback);
      int mode = p->next_opts->motion_blur_mode;
      bool double_rate = motion_blur_hz > 118 && motion_blur_hz < 122;
-     bool rate_ok = double_rate || (mode == 2 && motion_blur_hz > 59 && motion_blur_hz < 61);
--- 
-2.54.0.windows.1
-
+-    bool rate_ok = double_rate || (mode == 2 && motion_blur_hz > 59 && motion_blur_hz < 61);
++    int hz = double_rate ? 120 : motion_blur_hz > 59 && motion_blur_hz < 61 ? 60 : 0;
++    bool dynamic = p->recipe.count > 0;
++    const struct motion_rule *rule = motion_rule_for(&p->recipe, hz, frame->frame_id & 1,
++        p->motion_blur_frame_id == frame->frame_id ? p->motion_blur_hold : frame->num_vsyncs);
++    bool rate_ok = dynamic ? rule != NULL : double_rate || (mode == 2 && hz == 60);
+     bool motion_blur = (p->next_opts->motion_blur_strength > 0 ||
+                         (mode == 1 && p->next_opts->motion_blur_second > 0)) &&
+                frame->display_synced &&
+@@ -3263,11 +3286,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     uint64_t bar_single_signature = 0;
+     float bar_single_timestamp = 0;
+     if (frame->current) {
++        bool neural_window = motion_blur && p->next_opts->motion_blur_algorithm >= PL_MOTION_AMT && (dynamic ? p->recipe.interpolates : mode >= 4);
+         // Update queue state
+         struct pl_queue_params qparams = *pl_queue_params(
+             .pts = frame->current->pts + pts_offset,
+-            .radius = motion_blur ? 1.1f : pl_frame_mix_radius(&params),
+-            .prefetch_frames = p->next_opts->active_image_detection ? 4 : 0,
++            .radius = neural_window ? 4.1f : motion_blur ? 1.1f : pl_frame_mix_radius(&params),
++            .prefetch_frames = neural_window ? 6 : p->next_opts->active_image_detection ? 4 : 0,
+             .vsync_duration = can_interpolate ? frame->ideal_frame_vsync_duration : 0,
+             // Held source PTS is intentional for Motion blur; retain the
+             // past frame even when the queue estimates a 1:1 update ratio.
+@@ -3451,6 +3475,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     float motion_blur_timestamps[2];
+     float motion_blur_weight = -1.0f;
+     float previous_weight = 0.0f, midpoint_weight = 0.0f;
++    struct motion_step step = {.w = {0,0,0,0,1}};
+     if (motion_blur && mix.num_frames) {
+         int cur = -1, prev = -1, next = -1;
+         for (int i = 0; i < mix.num_frames; i++) {
+@@ -3460,9 +3485,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+             if (fp->causal_scene_tag == frame->frame_id) prev = i;
+             if (fp->causal_scene_tag == frame->frame_id + 2) next = i;
+         }
+-        if (mode >= 4 && cur >= 0)
+-            pl_motion_prefetch(p->rr,&mix,cur,(int)fabs(target.crop.x1-target.crop.x0),
+-                               (int)fabs(target.crop.y1-target.crop.y0));
++        if ((dynamic ? p->recipe.interpolates : mode >= 4) && cur >= 0)
++            pl_motion_prefetch_phases(p->rr,&mix,cur,(int)fabs(target.crop.x1-target.crop.x0),
++                                      (int)fabs(target.crop.y1-target.crop.y0),
++                                      dynamic ? p->recipe.quarters : mode == 10, &target, &params);
+         double dt = frame->ideal_frame_vsync_duration;
+         int slot = dt > 0 ? (int) llround((frame->ideal_frame_vsync - p->motion_blur_first_vsync) / dt) : -1;
+         int side = mode == 2 ? motion_smooth_neighbor(double_rate, frame->frame_id,
+@@ -3473,9 +3499,15 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+         struct motion_response fixed = motion_fixed_response(mode, slot);
+         if (mode >= 3)
+             weight = fixed.previous;
++        if (rule) {
++            if (slot >= 0 && slot < rule->count) step = rule->steps[slot];
++            side = step.forward ? 1 : -1;
++            weight = step.w[0];
++            fixed.midpoint = step.w[1] + step.w[2] + step.w[3];
++        }
+         int older = side > 0 ? cur : prev;
+         int newer = side > 0 ? next : cur;
+-        bool pair = p->motion_blur_transition && older >= 0 && newer >= 0 && (weight > 0 || fixed.midpoint > 0) &&
++        bool pair = p->motion_blur_transition && older >= 0 && newer >= 0 && ((dynamic && side > 0 ? step.w[4] : weight) > 0 || fixed.midpoint > 0) &&
+                     !mix.frames[newer]->scene_cut_tag;
+         if (cur >= 0) {
+             int indices[2] = {pair ? older : cur, newer};
+@@ -3504,7 +3536,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     analyzer_output_prepare(p, &target);
+     stats_time_start(p->stats, "render");
+     bool midpoint_used = false;
+-    bool render_ok = midpoint_weight > 0
++    bool render_ok = dynamic && midpoint_weight > 0
++        ? pl_render_image_mix_steps(p->rr, &mix, &target, &params, step.w[0], step.w+1,
++                                    p->recipe.quarters, step.forward, 6.0, &midpoint_used)
++        : midpoint_weight > 0
+         ? pl_render_image_mix_transition(p->rr, &mix, &target, &params, previous_weight,
+                                        midpoint_weight, 6.0, &midpoint_used,
+                                        mode == 10)
+@@ -5028,6 +5063,7 @@ static void update_hook_opts(struct priv *p, char **opts, const char *shaderpath
+ static void update_render_options(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
++    motion_recipe_parse(p->next_opts->motion_blur_recipe, &p->recipe);
+     pl_options pars = p->pars;
+     const struct gl_video_opts *opts = p->opts_cache->opts;
+     pars->params.background_color[0] = opts->background_color.r / 255.0;
+@@ -5077,6 +5113,8 @@ static void update_render_options(struct vo *vo)
+         req_frames += ceilf(pars->params.frame_mixer->kernel->radius) *
+                       (pars->params.skip_anti_aliasing ? 1 : 2);
+     }
++    if (p->next_opts->motion_blur_strength > 0 && p->next_opts->motion_blur_algorithm >= PL_MOTION_AMT)
++        req_frames = MPMAX(req_frames, 6);
+     req_frames = MPMIN(VO_MAX_REQ_FRAMES, req_frames);
+     // pl_queue also retains past frames for the symmetric mixing window,
+     vo_set_queue_params(vo, 0, req_frames, 2 * req_frames - 1);

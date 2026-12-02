@@ -1,23 +1,13 @@
-From d25454e511ae748276c07eca81fffdecabb9bd7e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Aaron <aaronmedeiros@gmail.com>
 Date: Tue, 1 Dec 2026 20:15:57 -0500
-Subject: [PATCH] Select optical flow algorithm and artifact fallback during
- playback
-
----
- src/include/libplacebo/renderer.h |   7 ++
- src/motion_dis.h                  |  58 ++++++++--
- src/motion_guide_types.h          |   2 +-
- src/motion_lookahead.h            |  31 +++--
- src/motion_midpoint.h             | 182 +++++++++++++++++++++++-------
- src/renderer.c                    |  57 +++++++++-
- 6 files changed, 271 insertions(+), 66 deletions(-)
+Subject: [PATCH] Support selectable interpolation, fallback and per-refresh recipes
 
 diff --git a/src/include/libplacebo/renderer.h b/src/include/libplacebo/renderer.h
-index 039c2d53..c16f9992 100644
+index 039c2d53e3dddd6eb0465962681636c0c1050242..f915b83f2e4e07c75b749c0b7bab62ca2c1b6611 100644
 --- a/src/include/libplacebo/renderer.h
 +++ b/src/include/libplacebo/renderer.h
-@@ -933,6 +933,13 @@ PL_API bool pl_render_image_mix_midpoint(pl_renderer rr, const struct pl_frame_m
+@@ -933,7 +933,24 @@ PL_API bool pl_render_image_mix_midpoint(pl_renderer rr, const struct pl_frame_m
                                           float previous_weight, float midpoint_weight,
                                           double budget_ms, bool *midpoint_used);
  
@@ -25,14 +15,25 @@ index 039c2d53..c16f9992 100644
 +    PL_MOTION_DIS,
 +    PL_MOTION_NVIDIA,
 +    PL_MOTION_RIFE,
++    PL_MOTION_AMT,
++    PL_MOTION_FLAVR, // 256-pixel guide
++    PL_MOTION_FLAVR_384,
++    PL_MOTION_FLAVR_512,
 +};
 +
 +PL_API void pl_motion_configure(pl_renderer rr, enum pl_motion_algorithm algorithm, bool fallback);
  PL_API void pl_motion_prefetch(pl_renderer rr, const struct pl_frame_mix *mix, int current, int width, int height);
++PL_API void pl_motion_prefetch_phases(pl_renderer rr, const struct pl_frame_mix *mix, int current, int width, int height, bool quarters, const struct pl_frame *target, const struct pl_render_params *params);
++// Per-refresh weights of the older endpoint and three ordered intermediate positions.
++PL_API bool pl_render_image_mix_steps(pl_renderer rr, const struct pl_frame_mix *images,
++                               const struct pl_frame *target, const struct pl_render_params *params,
++                               float older, const float phases[3], bool quarters, bool forward,
++                               double budget_ms, bool *used);
  PL_API bool pl_render_image_mix_transition(pl_renderer rr, const struct pl_frame_mix *images,
                                            const struct pl_frame *target, const struct pl_render_params *params,
+                                           float previous_weight, float midpoint_weight, double budget_ms,
 diff --git a/src/motion_dis.h b/src/motion_dis.h
-index 19440eb5..8af9dbc6 100644
+index 19440eb594d3023b0c79a254b5c946122c770981..8af9dbc6e9e04a51f9dd5b52fb5c22734b96178d 100644
 --- a/src/motion_dis.h
 +++ b/src/motion_dis.h
 @@ -10,30 +10,45 @@ struct motion_dis {
@@ -125,7 +126,7 @@ index 19440eb5..8af9dbc6 100644
  static bool motion_dis_read(struct motion_dis *d,uint64_t a,uint64_t b,int w,int h,float *v) { return false; }
  static void motion_dis_close(struct motion_dis *d) {}
 diff --git a/src/motion_guide_types.h b/src/motion_guide_types.h
-index b9bedc2c..cb1b64a0 100644
+index b9bedc2c02acf63f2ebfbc519a0f3dbade6ee56d..cb1b64a0c00aa6489533ca133e089bf7ed04aee6 100644
 --- a/src/motion_guide_types.h
 +++ b/src/motion_guide_types.h
 @@ -9,5 +9,5 @@ struct motion_guide_sample {
@@ -136,55 +137,82 @@ index b9bedc2c..cb1b64a0 100644
 +    bool pending, ready, submitted_five;
  };
 diff --git a/src/motion_lookahead.h b/src/motion_lookahead.h
-index 49c80a3f..e10c9f47 100644
+index 49c80a3fbac82f1be5e78d89247e8071b339a9fb..169387b61a7aec54057fa8491e0e0a44f1877725 100644
 --- a/src/motion_lookahead.h
 +++ b/src/motion_lookahead.h
-@@ -13,7 +13,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+@@ -13,7 +13,8 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
              slot = g;
      }
      if (!slot) return NULL;
 -    size_t bytes=(size_t)w*h;
-+    size_t bytes=(size_t)w*h*(rr->dis.rife ? 4 : 1);
++    bool neural=rr->motion_algorithm>=PL_MOTION_AMT;
++    size_t bytes=(size_t)w*h*((neural || rr->dis.rife) ? 4 : 1);
      if (!pl_buf_recreate(rr->gpu,&slot->buf,pl_buf_params(.size=bytes,.storable=true,
              .host_readable=true,.host_read_poll=true,.memory_type=PL_BUF_MEM_DEVICE)))
          return NULL;
-@@ -23,7 +23,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+@@ -23,7 +24,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
          slot->pixels=pixels; slot->bytes=bytes;
      }
      struct pl_frame source=*frame;
 -    bool direct=pl_color_system_is_ycbcr_like(source.repr.sys) && !source.rotation;
-+    bool direct=!rr->dis.rife && pl_color_system_is_ycbcr_like(source.repr.sys) && !source.rotation;
++    bool direct=!neural && !rr->dis.rife && pl_color_system_is_ycbcr_like(source.repr.sys) && !source.rotation;
      int channel=0;
      pl_tex input=NULL;
      float scale=1.0f;
-@@ -78,7 +78,9 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+@@ -40,7 +41,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+             return NULL;
+         }
+     } else {
+-        pl_fmt fmt=pl_find_fmt(rr->gpu,PL_FMT_UNORM,4,8,8,PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
++        pl_fmt fmt=pl_find_fmt(rr->gpu,neural?PL_FMT_FLOAT:PL_FMT_UNORM,4,neural?16:8,neural?16:8,PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+         if (!fmt || !pl_tex_recreate(rr->gpu,&rr->motion_proxy,pl_tex_params(
+                 .w=w,.h=h,.format=fmt,.renderable=true,.sampleable=true))) return NULL;
+         if (!rr->motion_guide_renderer)
+@@ -49,7 +50,8 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+         source.num_overlays=0;
+         struct pl_frame dst={.num_planes=1,.planes={{.texture=rr->motion_proxy,.components=4,
+             .component_mapping={0,1,2,3}}},.color=pl_color_space_srgb,.repr=pl_color_repr_rgb};
+-        if (!pl_render_image(rr->motion_guide_renderer,&source,&dst,&pl_render_fast_params)) return NULL;
++        if (neural) dst.color=rr->nn_color;
++        if (!pl_render_image(rr->motion_guide_renderer,&source,&dst,neural?rr->nn_params:&pl_render_fast_params)) return NULL;
+         input=rr->motion_proxy;
+     }
+     float rect[4]={0,0,1,1};
+@@ -78,7 +80,12 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
          .description="Motion guide readback",.input=PL_SHADER_SIG_NONE,.output=PL_SHADER_SIG_NONE,
          .compute=true,.compute_group_size={8,8},.descriptors=desc,.num_descriptors=2,
          .variables=vars,.num_variables=4,
 -        .body=direct ?
-+        .body=rr->dis.rife ?
++        .body=neural ?
++            "ivec2 q=ivec2(gl_GlobalInvocationID.xy);if(all(lessThan(q,dims))){"
++            "uvec3 v=uvec3(round(clamp(texelFetch(guideIn,q,0).rgb,0.,1.)*1023.));"
++            "packedGray[q.y*dims.x+q.x]=v.r|(v.g<<10)|(v.b<<20);}" : rr->dis.rife ?
 +            "ivec2 q=ivec2(gl_GlobalInvocationID.xy); if(all(lessThan(q,dims)))"
 +            "packedGray[q.y*dims.x+q.x]=packUnorm4x8(texelFetch(guideIn,q,0));" : direct ?
              "ivec2 q=ivec2(gl_GlobalInvocationID.xy); if(q.x<dims.x/4 && q.y<dims.y){ vec4 g;"
              "for(int i=0;i<4;i++){vec2 p=vec2(q.x*4+i,q.y)+.5;float v=0.;"
              "for(int y=-1;y<=1;y+=2)for(int x=-1;x<=1;x+=2)v+=textureLod(guideIn,"
-@@ -87,7 +89,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+@@ -87,7 +94,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
              "ivec2 q=ivec2(gl_GlobalInvocationID.xy);if(q.x<dims.x/4 && q.y<dims.y){vec4 g;for(int i=0;i<4;i++)"
              "g[i]=dot(texelFetch(guideIn,ivec2(q.x*4+i,q.y),0).rgb,vec3(.299,.587,.114));"
              "packedGray[q.y*(dims.x/4)+q.x]=packUnorm4x8(g);}"}) &&
 -        pl_dispatch_compute(rr->dp,pl_dispatch_compute_params(.shader=&sh,.dispatch_size={(w/4+7)/8,(h+7)/8,1}));
-+        pl_dispatch_compute(rr->dp,pl_dispatch_compute_params(.shader=&sh,.dispatch_size={((rr->dis.rife ? w : w/4)+7)/8,(h+7)/8,1}));
++        pl_dispatch_compute(rr->dp,pl_dispatch_compute_params(.shader=&sh,.dispatch_size={(((neural || rr->dis.rife) ? w : w/4)+7)/8,(h+7)/8,1}));
      if (direct && source.release) source.release(rr->gpu,&source);
      if (!ok) {pl_dispatch_abort(rr->dp,&sh); return NULL;}
      slot->id=++rr->motion_guide_sequence;slot->signature=signature;slot->crop=frame->crop;
-@@ -98,9 +100,17 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+@@ -98,9 +105,30 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
  
  void pl_motion_prefetch(pl_renderer rr, const struct pl_frame_mix *mix, int current, int width,int height)
  {
 -    if (current<0 || !width || !height || !motion_dis_open(&rr->dis)) return;
 -    int w=PL_CLAMP((MOTION_GUIDE_MAX*width/PL_MAX(width,height)) & ~3,16,MOTION_GUIDE_MAX);
 -    int h=PL_CLAMP(MOTION_GUIDE_MAX*height/PL_MAX(width,height),16,MOTION_GUIDE_MAX);
-+    if (current<0 || !width || !height || !motion_dis_open(&rr->dis, rr->log)) return;
++    bool neural=rr->motion_algorithm>=PL_MOTION_AMT;
++    if (current<0 || !width || !height) return;
++    if (neural) {
++        if (!rr->nn_params || !nn_start(&rr->nn,rr->log,rr->motion_algorithm>=PL_MOTION_FLAVR,rr->flow_fallback)) return;
++    } else if (!motion_dis_open(&rr->dis,rr->log)) return;
 +    // Prefetch runs outside pl_render_image_mix. Its compute passes must not
 +    // call the previous frame's info callback with an expired pass_state.
 +    pl_dispatch_callback(rr->dp, NULL, NULL);
@@ -193,12 +221,46 @@ index 49c80a3f..e10c9f47 100644
 +        const char *size = getenv("MPV_HT_RIFE_GUIDE");
 +        limit = size && !strcmp(size, "960") ? 960 : size && !strcmp(size,"256") ? 256 : 512;
 +    }
++    if (rr->motion_algorithm >= PL_MOTION_FLAVR) {
++        limit = rr->motion_algorithm == PL_MOTION_FLAVR_512 ? 512 :
++                rr->motion_algorithm == PL_MOTION_FLAVR_384 ? 384 : 256;
++    } else if (neural) {
++        limit=rr->motion_five ? 128 : 256;
++        const char *size=getenv("MPV_HT_NEURAL_GUIDE");
++        if (size && (!strcmp(size,"128") || !strcmp(size,"192") ||
++                     !strcmp(size,"256") || !strcmp(size,"384"))) limit=atoi(size);
++    }
 +    int w=PL_CLAMP((limit*width/PL_MAX(width,height)) & ~3,16,limit);
 +    int h=PL_CLAMP(limit*height/PL_MAX(width,height),16,limit);
      for (int i=0;i<MOTION_GUIDE_SLOTS;i++) {
          struct motion_guide_sample *g=&rr->motion_guides[i];
          if (g->pending && !pl_buf_poll(rr->gpu,g->buf,0)) {
-@@ -111,10 +121,13 @@ void pl_motion_prefetch(pl_renderer rr, const struct pl_frame_mix *mix, int curr
+@@ -108,13 +136,64 @@ void pl_motion_prefetch(pl_renderer rr, const struct pl_frame_mix *mix, int curr
+             g->pending=false;
+         }
+     }
++    if (neural) {
++        struct motion_guide_sample *g[32]={0};
++        int begin=PL_MAX(0,current-1),end=PL_MIN(mix->num_frames,begin+32);
++        for(int i=begin;i<end;i++)
++            g[i-begin]=motion_source_guide(rr,mix->frames[i],mix->signatures[i],w,h);
++        for(int i=PL_MAX(current,begin+1);i<end;i++) {
++            int j=i-begin;
++            struct motion_guide_sample *a=g[j-1],*b=g[j];
++            if(!a||!b||!a->ready||!b->ready||mix->frames[i]->scene_cut_tag) continue;
++            if (a->id==b->preceding_submission && b->submitted_five==rr->motion_five) continue;
++            bool four=rr->motion_algorithm>=PL_MOTION_FLAVR;
++            if(four && i+1==end) continue; // await the real future frame
++            struct motion_guide_sample *p=four && j>=2 && !mix->frames[i-1]->scene_cut_tag?g[j-2]:a;
++            struct motion_guide_sample *n=four && !mix->frames[i+1]->scene_cut_tag?g[j+1]:b;
++            if(!p||!n||!p->ready||!n->ready) continue;
++            const uint8_t *input[]={p->pixels,a->pixels,b->pixels,n->pixels};
++            if(nn_submit(&rr->nn,a->id,b->id,w,h,rr->motion_five?3:1,rr->nn_color.transfer==PL_COLOR_TRC_PQ,input)) {
++                b->preceding_submission=a->id;b->submitted_five=rr->motion_five;
++            }
++        }
++        return;
++    }
      struct motion_guide_sample *old=NULL;
      for (int i=current;i<mix->num_frames;i++) {
          struct motion_guide_sample *g=motion_source_guide(rr,mix->frames[i],mix->signatures[i],w,h);
@@ -214,11 +276,37 @@ index 49c80a3f..e10c9f47 100644
          old=g;
      }
  }
++
++void pl_motion_prefetch_phases(pl_renderer rr, const struct pl_frame_mix *mix, int current,
++                               int width, int height, bool quarters,const struct pl_frame *target,const struct pl_render_params *params)
++{
++    if (rr->motion_five != quarters) {
++        rr->motion_five = quarters;
++        rr->motion_pair_seen = false;
++        rr->motion_cooldown = 0;
++    }
++    struct pl_render_params guide=*params;
++    if (rr->motion_algorithm>=PL_MOTION_AMT) {
++        uint64_t config=render_params_info(params).hash;
++        struct pl_color_space encoding=target->color;
++        if (encoding.transfer==PL_COLOR_TRC_LINEAR || encoding.transfer==PL_COLOR_TRC_SCRGB)
++            encoding.transfer=PL_COLOR_TRC_PQ;
++        if (config!=rr->nn_config || !pl_color_space_equal(&rr->nn_color,&encoding)) {
++            rr->nn_config=config;rr->nn_color=encoding;
++            rr->motion_pair_seen=false;
++            for(int j=0;j<MOTION_GUIDE_SLOTS;j++) rr->motion_guides[j].id=0;
++        }
++        guide.info_callback=NULL;guide.info_priv=NULL;
++        rr->nn_params=&guide;
++    }
++    pl_motion_prefetch(rr, mix, current, width, height);
++    rr->nn_params=NULL;
++}
 diff --git a/src/motion_midpoint.h b/src/motion_midpoint.h
-index facca8bc..a2fbee4f 100644
+index facca8bc0a93495aa0583ce37fd1c85f81fa7958..736daa90c3609b68f588f326c068fce2e59ff215 100644
 --- a/src/motion_midpoint.h
 +++ b/src/motion_midpoint.h
-@@ -10,6 +10,67 @@ static pl_shader motion_pass(pl_renderer rr, pl_tex target, const char *name)
+@@ -10,6 +10,69 @@ static pl_shader motion_pass(pl_renderer rr, pl_tex target, const char *name)
      return sh;
  }
  
@@ -283,10 +371,27 @@ index facca8bc..a2fbee4f 100644
 +        .shader=&sh, .target=rr->motion_reject, .timer=rr->motion_timer[1]));
 +}
 +
++#include "motion_neural_render.h"
++
  static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame frames[2],
                                      struct pl_color_space linear, double budget_ms, bool five)
  {
-@@ -69,53 +130,87 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
+@@ -26,12 +89,12 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
+     // Read completed GPU timings without stalling playback. Give the normal
+     // renderer some headroom within an 8.33 ms refresh, then retry periodically.
+     if (!rr->motion_timers_initialized) {
+-        for (int i = 0; i < 3; i++)
++        for (int i = 0; i < PL_ARRAY_SIZE(rr->motion_timer); i++)
+             rr->motion_timer[i] = pl_timer_create(rr->gpu);
+         rr->motion_timers_initialized = true;
+     }
+     uint64_t elapsed = 0;
+-    for (int i = 0; i < 3; i++) {
++    for (int i = 0; i < PL_ARRAY_SIZE(rr->motion_timer); i++) {
+         uint64_t sample, latest = 0;
+         while ((sample = pl_timer_query(rr->gpu, rr->motion_timer[i])))
+             latest = sample;
+@@ -69,66 +132,105 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
      if (!fmt || !(frames[0].tex->params.format->caps & PL_FMT_CAP_LINEAR) ||
                  !(frames[1].tex->params.format->caps & PL_FMT_CAP_LINEAR))
          return false;
@@ -298,6 +403,8 @@ index facca8bc..a2fbee4f 100644
 +    if (!pl_tex_recreate(rr->gpu, &rr->motion_midpoint, pl_tex_params(
 +            .w=w, .h=h, .format=fmt, .renderable=true, .sampleable=true)))
          return false;
++    if (rr->motion_algorithm >= PL_MOTION_AMT)
++        return nn_render_phases(rr,frames,linear,gw,gh,guide_ids,five,fmt);
      pl_shader sh;
      ident_t uv;
 -    size_t pixels = (size_t)gw * gh;
@@ -414,48 +521,258 @@ index facca8bc..a2fbee4f 100644
 +    }
 +    if (rr->flow_fallback && !rr->dis.rife && !motion_prepare_rejection(rr, frames, gw, gh, five))
          return false;
-     sh = motion_pass(rr, rr->motion_midpoint, "Warp in display-linear light");
-     ident_t flow = sh_bind(sh, rr->motion_warp, PL_TEX_ADDRESS_CLAMP,
-@@ -128,7 +223,7 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
+-    sh = motion_pass(rr, rr->motion_midpoint, "Warp in display-linear light");
+-    ident_t flow = sh_bind(sh, rr->motion_warp, PL_TEX_ADDRESS_CLAMP,
+-                           PL_TEX_SAMPLE_LINEAR, "field", NULL, &uv, NULL);
+-    ident_t endpoint[2];
+-    for (int i=0; i<2; i++)
+-        endpoint[i] = sh_bind(sh, frames[i].tex, PL_TEX_ADDRESS_CLAMP, PL_TEX_SAMPLE_LINEAR,
+-                              "endpoint", NULL, NULL, NULL);
+-    GLSL("vec4 color; vec4 midpoint=vec4(0.0); vec2 uv="$";\n", uv);
      for (int phase = five ? 1 : 2; phase <= (five ? 3 : 2); phase++) {
++        pl_tex *texture = phase == 2 ? &rr->motion_midpoint : &rr->motion_quarters[phase/2];
++        if (phase != 2 && !pl_tex_recreate(rr->gpu, texture, pl_tex_params(
++                .w=w, .h=h, .format=fmt, .renderable=true, .sampleable=true)))
++            return false;
++        sh = motion_pass(rr, *texture, "Warp in display-linear light");
++        ident_t flow = sh_bind(sh, rr->motion_warp, PL_TEX_ADDRESS_CLAMP,
++                               PL_TEX_SAMPLE_LINEAR, "field", NULL, &uv, NULL);
++        ident_t endpoint[2];
++        for (int i=0; i<2; i++)
++            endpoint[i] = sh_bind(sh, frames[i].tex, PL_TEX_ADDRESS_CLAMP, PL_TEX_SAMPLE_LINEAR,
++                                  "endpoint", NULL, NULL, NULL);
++        GLSL("vec4 color; vec4 midpoint=vec4(0.0); vec2 uv="$";\n", uv);
          float t = 0.25f * phase;
-         float share = five ? (phase == 2 ? 0.4f : 0.3f) : 1.0f;
+-        float share = five ? (phase == 2 ? 0.4f : 0.3f) : 1.0f;
 -        GLSL("{ vec2 pos[2]; vec2 weights=vec2(%f,%f);\n", 1.0-t, (double)t);
 +        GLSL("{ vec2 pos[2]; vec2 weights=vec2(%f,%f);\n", rr->dis.rife ? 1.0 : 1.0-t, rr->dis.rife ? 1.0 : (double)t);
          GLSL("float localY=clamp(uv.y,"$","$");\n", SH_FLOAT(0.5f/gh),SH_FLOAT(1.0f-0.5f/gh));
          for (int i=0;i<2;i++) {
              int row=(five?(phase-1)*2:0)+i;
-@@ -154,5 +249,6 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
-     rr->motion_pair_ready = pl_dispatch_finish(rr->dp, pl_dispatch_params(
-         .shader=&sh, .target=rr->motion_midpoint, .timer=rr->motion_timer[2]));
- 
+@@ -146,13 +248,15 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
+             if (!pl_color_space_equal(&color, &linear))
+                 pl_shader_color_map_ex(sh, NULL, pl_color_map_args(color, linear));
+             pl_shader_set_alpha(sh, &repr, PL_ALPHA_PREMULTIPLIED);
+-            GLSL("midpoint+=%f*weights[%d]*color;\n",(double)share,i);
++            GLSL("midpoint+=weights[%d]*color;\n",i);
+         }
+         GLSL("}\n");
++        GLSL("color=midpoint;\n");
++        if (!pl_dispatch_finish(rr->dp, pl_dispatch_params(
++                .shader=&sh, .target=*texture, .timer=rr->motion_timer[1+phase])))
++            return false;
+     }
+-    GLSL("color=midpoint;\n");
+-    rr->motion_pair_ready = pl_dispatch_finish(rr->dp, pl_dispatch_params(
+-        .shader=&sh, .target=rr->motion_midpoint, .timer=rr->motion_timer[2]));
+-
++    rr->motion_pair_ready = true;
 +    PL_DEBUG(rr, "Motion pair presented-ready: %s phases=%d ready=%d", rr->dis.rife_fallback ? "RIFE+fallback" : rr->dis.rife ? "RIFE" : rr->dis.nvidia ? "NVIDIA" : "DIS", five?3:1, rr->motion_pair_ready);
      return rr->motion_pair_ready;
  }
+diff --git a/src/motion_neural.h b/src/motion_neural.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dde6ef108042029cfdb986271adfaec4875e8ec4
+--- /dev/null
++++ b/src/motion_neural.h
+@@ -0,0 +1,93 @@
++// Asynchronous, bounded local test transport. The presentation thread never waits for inference.
++#define NN_SIDE 512
++#define NN_PIXELS (NN_SIDE * NN_SIDE)
++#define NN_STRIDE (64 + NN_PIXELS * 40)
++#define NN_SLOTS 8
++#ifdef _WIN32
++struct nn_worker {
++    HANDLE mapping, process;
++    uint8_t *base;
++    uint32_t sequence;
++    bool attempted;
++};
++struct nn_job {
++    LONG state;
++    uint32_t w,h,phases,seq,pq;
++    uint64_t a,b;
++};
++static void nn_close(struct nn_worker *n)
++{
++    if (n->process) { TerminateProcess(n->process,0); CloseHandle(n->process); }
++    if (n->base) UnmapViewOfFile(n->base);
++    if (n->mapping) CloseHandle(n->mapping);
++    *n=(struct nn_worker){0};
++}
++static bool nn_start(struct nn_worker *n, pl_log log, bool flavr, bool guard)
++{
++    if (n->attempted) {
++        if (!n->process) return false;
++        if (WaitForSingleObject(n->process,0)==WAIT_TIMEOUT) return true;
++        pl_msg(log,PL_LOG_ERR,"Neural inference worker exited. Check neural-motion/worker-error.log.");
++        nn_close(n); n->attempted=true;
++        return false;
++    }
++    wchar_t dir[2048],python[2300],cmd[8192],key[96];
++    n->attempted=true;
++    DWORD len=GetModuleFileNameW(NULL,dir,PL_ARRAY_SIZE(dir));
++    if (!len || len>=PL_ARRAY_SIZE(dir)) goto fail;
++    wchar_t *slash=wcsrchr(dir,L'\\');
++    if (!slash) goto fail;
++    *slash=0;
++    swprintf(python,PL_ARRAY_SIZE(python),L"%ls\\portable_config\\modules\\neural\\runtime\\python.exe",dir);
++    if (GetFileAttributesW(python)==INVALID_FILE_ATTRIBUTES) goto fail;
++    swprintf(key,PL_ARRAY_SIZE(key),L"Local\\mpv-ht-nn-%lu-%p-%llu",GetCurrentProcessId(),(void *)n,(unsigned long long)GetTickCount64());
++    n->mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,NN_SLOTS*NN_STRIDE,key);
++    if (!n->mapping || GetLastError()==ERROR_ALREADY_EXISTS) goto fail;
++    n->base=MapViewOfFile(n->mapping,FILE_MAP_ALL_ACCESS,0,0,0);
++    if (!n->base) goto fail;
++    swprintf(cmd,PL_ARRAY_SIZE(cmd),L"\"%ls\" -B -u \"%ls\\neural-motion\\neural_worker.py\" \"%ls\" %lu %ls %d --max-side %d",python,dir,key,GetCurrentProcessId(),flavr?L"flavr":L"amt",(int)guard,NN_SIDE);
++    STARTUPINFOW si={.cb=sizeof(si)};
++    PROCESS_INFORMATION pi={0};
++    if (!CreateProcessW(python,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,dir,&si,&pi)) goto fail;
++    CloseHandle(pi.hThread); n->process=pi.hProcess;
++    pl_msg(log,PL_LOG_INFO,"%s inference worker started (artifact fallback %s)",flavr?"FLAVR 2x":"AMT-S",guard?"on":"off");
++    return true;
++fail:
++    pl_msg(log,PL_LOG_ERR,"Could not start neural inference worker (Windows error %lu)",GetLastError());
++    nn_close(n); n->attempted=true;
++    return false;
++}
++static bool nn_submit(struct nn_worker *n, uint64_t a,uint64_t b,int w,int h,int ph,bool pq,const uint8_t *pixels[4])
++{
++    if (!n->base || w*h>NN_PIXELS) return false;
++    struct nn_job *slot=NULL;
++    for (int i=0;i<NN_SLOTS;i++) {
++        struct nn_job *j=(void *)(n->base+i*NN_STRIDE);
++        LONG state=InterlockedCompareExchange(&j->state,0,0);
++        if (state && j->a==a && j->b==b && j->phases==ph) return true;
++        if ((!state || state==3) && (!slot || j->seq<slot->seq)) slot=j;
++    }
++    if (!slot) return false;
++    InterlockedExchange(&slot->state,4);
++    slot->pq=pq;slot->w=w;slot->h=h;slot->phases=ph;slot->seq=++n->sequence;slot->a=a;slot->b=b;
++    size_t bytes=(size_t)w*h*4;
++    for (int i=0;i<4;i++) memcpy((uint8_t *)slot+64+i*bytes,pixels[i],bytes);
++    InterlockedExchange(&slot->state,1);
++    return true;
++}
++static const void *nn_result(struct nn_worker *n,uint64_t a,uint64_t b,int ph)
++{
++    for (int i=0;n->base && i<NN_SLOTS;i++) {
++        struct nn_job *j=(void *)(n->base+i*NN_STRIDE);
++        if (InterlockedCompareExchange(&j->state,0,0)==3 && j->a==a && j->b==b && j->phases==ph)
++            return (uint8_t *)j+64+NN_PIXELS*16;
++    }
++    return NULL;
++}
++#else
++struct nn_worker { int unused; };
++static void nn_close(struct nn_worker *n) {}
++static bool nn_start(struct nn_worker *n,pl_log l,bool f,bool g){return false;}
++static bool nn_submit(struct nn_worker *n,uint64_t a,uint64_t b,int w,int h,int p,bool pq,const uint8_t *s[4]){return false;}
++static const void *nn_result(struct nn_worker *n,uint64_t a,uint64_t b,int p){return NULL;}
++#endif
+diff --git a/src/motion_neural_render.h b/src/motion_neural_render.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b990f5d3cb5833621aafdd7257797421ccd6c9b
+--- /dev/null
++++ b/src/motion_neural_render.h
+@@ -0,0 +1,41 @@
++static bool nn_render_phases(pl_renderer rr,const struct cached_frame frames[2],
++                             struct pl_color_space color,int gw,int gh,
++                             uint64_t ids[2],bool five,pl_fmt fmt)
++{
++    int count=five?3:1;
++    const void *out=nn_result(&rr->nn,ids[0],ids[1],count);
++    if (!out) return false;
++    pl_fmt field=pl_find_fmt(rr->gpu,PL_FMT_FLOAT,4,16,16,PL_FMT_CAP_LINEAR);
++    if (!field || !pl_tex_recreate(rr->gpu,&rr->motion_warp,pl_tex_params(
++            .w=gw,.h=gh*count,.format=field,.sampleable=true,.host_writable=true))) return false;
++    if (!pl_tex_upload(rr->gpu,pl_tex_transfer_params(.tex=rr->motion_warp,.ptr=(void *)out))) return false;
++    for (int k=0;k<count;k++) {
++        int phase=five?k+1:2;
++        float t=phase*.25f;
++        pl_tex *dst=phase==2?&rr->motion_midpoint:&rr->motion_quarters[phase/2];
++        if (phase!=2 && !pl_tex_recreate(rr->gpu,dst,pl_tex_params(.w=frames[1].tex->params.w,
++            .h=frames[1].tex->params.h,.format=fmt,.renderable=true,.sampleable=true))) return false;
++        pl_shader sh=motion_pass(rr,*dst,"Neural motion prediction");
++        ident_t uv, tile=sh_bind(sh,rr->motion_warp,PL_TEX_ADDRESS_CLAMP,PL_TEX_SAMPLE_LINEAR,"prediction",NULL,&uv,NULL);
++        GLSL("vec4 color; vec2 uv="$"; vec4 model=textureLod("$",vec2(uv.x,(clamp(uv.y,"$","$")+%f)/%f),0.0); color=vec4(model.rgb,1.0);\n",uv,tile,SH_FLOAT(.5f/gh),SH_FLOAT(1.0f-.5f/gh),(double)k,(double)count);
++        pl_shader_linearize(sh,&rr->nn_color);
++        if (rr->flow_fallback) {
++            GLSL("vec4 neural=color; vec4 blend=vec4(0.0);\n");
++            for (int i=0;i<2;i++) {
++                ident_t tex=sh_bind(sh,frames[i].tex,PL_TEX_ADDRESS_CLAMP,PL_TEX_SAMPLE_LINEAR,"original",NULL,NULL,NULL);
++                GLSL("color=textureLod("$",uv,0.0);\n",tex);
++                struct pl_color_space linear=color, source=frames[i].color;
++                linear.transfer=PL_COLOR_TRC_LINEAR;
++                source.hdr=linear.hdr;
++                if (!pl_color_space_equal(&source,&linear))
++                    pl_shader_color_map_ex(sh,NULL,pl_color_map_args(source,linear));
++                GLSL("blend+=color*%f;\n",i?(double)t:1.0-t);
++            }
++            GLSL("color=mix(neural,blend,model.a);\n");
++        }
++        if (!pl_dispatch_finish(rr->dp,pl_dispatch_params(.shader=&sh,.target=*dst,.timer=rr->motion_timer[1+phase]))) return false;
++    }
++    rr->motion_pair_ready=true;
++    PL_DEBUG(rr,"%s neural pair rendered phases=%d fallback=%d",rr->motion_algorithm==PL_MOTION_AMT?"AMT-S":"FLAVR 2x",count,rr->flow_fallback);
++    return true;
++}
 diff --git a/src/renderer.c b/src/renderer.c
-index da21cb3d..05600053 100644
+index da21cb3d6008abfc3bf56f7aa6288d18275ee5c4..d73b1e879fc38ce22cdca4c5c0d04b2d62668cca 100644
 --- a/src/renderer.c
 +++ b/src/renderer.c
-@@ -102,7 +102,9 @@ struct pl_renderer_t {
+@@ -58,6 +58,7 @@ struct icc_state {
+ 
+ #include "motion_dis.h"
+ #include "motion_guide_types.h"
++#include "motion_neural.h"
+ 
+ struct pl_renderer_t {
+     pl_gpu gpu;
+@@ -102,13 +103,19 @@ struct pl_renderer_t {
      PL_ARRAY(struct cached_frame) frames;
      PL_ARRAY(pl_tex) frame_fbos;
      pl_tex motion_blur_cut_tex;
 -    pl_tex motion_flow, motion_midpoint, motion_warp;
-+    pl_tex motion_flow, motion_midpoint, motion_warp, motion_reject;
+-    pl_timer motion_timer[3];
++    pl_tex motion_flow, motion_midpoint, motion_quarters[2], motion_warp, motion_reject;
 +    enum pl_motion_algorithm motion_algorithm;
 +    bool flow_fallback;
-     pl_timer motion_timer[3];
++    pl_timer motion_timer[5]; // guide, mask, and three phase warps
      uint64_t motion_pair[2];
      bool motion_pair_seen, motion_pair_ready, motion_timers_initialized;
-@@ -207,6 +209,7 @@ void pl_renderer_destroy(pl_renderer *p_rr)
+     int motion_cooldown;
+     bool motion_five;
+     struct motion_dis dis;
++    struct nn_worker nn;
++    struct pl_color_space nn_color;
++    uint64_t nn_config;
++    const struct pl_render_params *nn_params; // borrowed for the prefetch call only
+     pl_renderer motion_guide_renderer;
+     pl_tex motion_proxy;
+     uint64_t motion_guide_sequence;
+@@ -199,6 +206,7 @@ void pl_renderer_destroy(pl_renderer *p_rr)
+     pl_tex_destroy(rr->gpu, &rr->causal_proxy_tex);
+     pl_tex_destroy(rr->gpu, &rr->hlg_measure_tex);
+     pl_tex_destroy(rr->gpu, &rr->motion_blur_cut_tex);
++    nn_close(&rr->nn);
+     motion_dis_close(&rr->dis);
+     if (rr->motion_guide_renderer) pl_renderer_destroy(&rr->motion_guide_renderer);
+     pl_tex_destroy(rr->gpu,&rr->motion_proxy);
+@@ -207,10 +215,12 @@ void pl_renderer_destroy(pl_renderer *p_rr)
          free(rr->motion_guides[i].pixels);
      }
      free(rr->dis_vectors);
 +    pl_tex_destroy(rr->gpu, &rr->motion_reject);
      pl_tex_destroy(rr->gpu, &rr->motion_warp);
      pl_tex_destroy(rr->gpu, &rr->motion_flow);
++    for (int i = 0; i < 2; i++) pl_tex_destroy(rr->gpu, &rr->motion_quarters[i]);
      pl_tex_destroy(rr->gpu, &rr->motion_midpoint);
-@@ -4708,6 +4711,31 @@ static struct params_info render_params_info(const struct pl_render_params *para
+-    for (int i = 0; i < 3; i++)
++    for (int i = 0; i < PL_ARRAY_SIZE(rr->motion_timer); i++)
+         pl_timer_destroy(rr->gpu, &rr->motion_timer[i]);
+     pcurve_destroy(rr->gpu, &rr->p_curve_state);
+ 
+@@ -4708,6 +4718,32 @@ static struct params_info render_params_info(const struct pl_render_params *para
      return info;
  }
  
@@ -464,6 +781,7 @@ index da21cb3d..05600053 100644
 +    if (rr->motion_algorithm == algorithm && rr->flow_fallback == fallback)
 +        return;
 +
++    nn_close(&rr->nn);
 +    motion_dis_close(&rr->dis);
 +    rr->motion_algorithm = algorithm;
 +    rr->flow_fallback = fallback;
@@ -487,7 +805,26 @@ index da21cb3d..05600053 100644
  #include "motion_lookahead.h"
  #include "motion_midpoint.h"
  
-@@ -5078,6 +5106,7 @@ inter_pass_error:
+@@ -4717,7 +4753,8 @@ static bool render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
+                              const struct pl_frame *ptarget,
+                              const struct pl_render_params *params,
+                              float motion_blur_previous_weight, float midpoint_weight,
+-                             double budget_ms, bool *midpoint_used, bool five)
++                             double budget_ms, bool *midpoint_used, bool five,
++                             const float *phases, bool forward)
+ {
+     if (!images->num_frames)
+         return pl_render_image(rr, NULL, ptarget, params);
+@@ -4739,7 +4776,7 @@ static bool render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
+                 midpoint_weight + motion_blur_previous_weight <= 1.000001f);
+         require(isfinite(motion_blur_previous_weight) && motion_blur_previous_weight <= 1.0f);
+     }
+-    const struct pl_frame *refimg = midpoint_weight > 0 ? images->frames[1] : pl_frame_mix_nearest(images);
++    const struct pl_frame *refimg = midpoint_weight > 0 ? images->frames[forward ? 0 : 1] : pl_frame_mix_nearest(images);
+     struct pass_state pass = {
+         .rr = rr,
+         .params = params,
+@@ -5078,15 +5115,22 @@ inter_pass_error:
      }
  
      if (midpoint_weight > 0) {
@@ -495,11 +832,31 @@ index da21cb3d..05600053 100644
          if (!motion_blur_guard)
              goto fallback;
          if (!motion_prepare_midpoint(rr, frames, target->color, budget_ms, five)) {
-@@ -5121,11 +5150,28 @@ inter_pass_error:
+-            // Reuse the already-rendered current endpoint for this pair.
+-            frames[0] = frames[1];
+-            weights[0] = wsum = 1;
+-            pass.info.count = fidx = 1;
++            if (rr->motion_algorithm >= PL_MOTION_AMT && rr->flow_fallback) {
++                float older = .75f*phases[0] + .5f*phases[1] + .25f*phases[2];
++                weights[0] += older;
++                weights[1] -= older;
++                PL_DEBUG(rr, "Late neural prediction: using timed endpoint blend");
++            } else {
++                frames[0] = frames[forward ? 0 : 1];
++                weights[0] = wsum = 1;
++                pass.info.count = fidx = 1;
++                motion_blur_guard = false;
++            }
+             midpoint_weight = 0;
+-            motion_blur_guard = false;
+         }
+     }
+ 
+@@ -5121,11 +5165,32 @@ inter_pass_error:
          GLSL("float motion_blur_cut = textureLod("$", vec2(0.5), 0.0).r;\n", mask);
      }
  
-+    bool use_reject = midpoint_weight > 0 &&
++    bool use_reject = rr->motion_algorithm < PL_MOTION_AMT && midpoint_weight > 0 &&
 +                      (rr->dis.rife ? rr->dis.rife_fallback : rr->flow_fallback);
 +    if (use_reject && rr->dis.rife) {
 +        ident_t pos, mask = sh_bind(sh, rr->motion_reject, PL_TEX_ADDRESS_CLAMP,
@@ -517,26 +874,33 @@ index da21cb3d..05600053 100644
 +             pos, mask, mask, mask, mask);
 +    }
      if (midpoint_weight > 0) {
-         ident_t pos, mid = sh_bind(sh, rr->motion_midpoint, PL_TEX_ADDRESS_CLAMP,
-                                    PL_TEX_SAMPLE_NEAREST, "midpoint", NULL, &pos, NULL);
+-        ident_t pos, mid = sh_bind(sh, rr->motion_midpoint, PL_TEX_ADDRESS_CLAMP,
+-                                   PL_TEX_SAMPLE_NEAREST, "midpoint", NULL, &pos, NULL);
 -        GLSL("mix_color += (1.0 - motion_blur_cut) * "$" * textureLod("$", "$", 0.0);\n",
 -             SH_FLOAT_DYN(midpoint_weight), mid, pos);
-+        GLSL("mix_color += (1.0 - motion_blur_cut) * %s * "$" * textureLod("$", "$", 0.0);\n",
-+             use_reject ? "(1.0-reject)" : "1.0", SH_FLOAT_DYN(midpoint_weight), mid, pos);
++        for (int i = 0; i < 3; i++) {
++            if (phases[i] <= 0) continue;
++            pl_tex tex = i == 1 ? rr->motion_midpoint : rr->motion_quarters[i/2];
++            ident_t pos, img = sh_bind(sh, tex, PL_TEX_ADDRESS_CLAMP,
++                                       PL_TEX_SAMPLE_NEAREST, "motion_phase", NULL, &pos, NULL);
++            GLSL("mix_color += (1.0-motion_blur_cut)*%s*"$"*textureLod("$","$",0.0);\n",
++                 use_reject ? "(1.0-reject)" : "1.0", SH_FLOAT_DYN(phases[i]), img, pos);
++        }
      }
      int comps = 0;
      for (int i = 0; i < fidx; i++) {
-@@ -5161,6 +5207,9 @@ inter_pass_error:
+@@ -5161,6 +5226,10 @@ inter_pass_error:
          if (mixing) {
              float weight = weights[i] / wsum - (i == 1 ? midpoint_weight : 0.0f);
              if (motion_blur_guard) {
 +                if (use_reject)
 +                    GLSL("mix_color += (1.0-motion_blur_cut)*reject*"$"*color;\n",
-+                         SH_FLOAT_DYN(0.5f * midpoint_weight));
++                         SH_FLOAT_DYN(phases[1] * 0.5f + phases[0] * (i ? 0.25f : 0.75f) +
++                                      phases[2] * (i ? 0.75f : 0.25f)));
                  GLSL("mix_color += mix("$", "$", motion_blur_cut) * color; \n",
                       SH_FLOAT_DYN(weight), SH_FLOAT(images->frames[i] == refimg ? 1.0f : 0.0f));
              } else {
-@@ -5198,6 +5247,8 @@ inter_pass_error:
+@@ -5198,6 +5267,8 @@ inter_pass_error:
      if (!pass_output_target(&pass))
          goto fallback;
  
@@ -545,6 +909,53 @@ index da21cb3d..05600053 100644
      if (midpoint_used)
          *midpoint_used = midpoint_weight > 0;
      pass_uninit(&pass);
--- 
-2.54.0.windows.1
-
+@@ -5220,7 +5291,7 @@ bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
+                          const struct pl_frame *target,
+                          const struct pl_render_params *params)
+ {
+-    return render_image_mix(rr, images, target, params, -1.0f, 0.0f, 0, NULL, 0);
++    return render_image_mix(rr, images, target, params, -1.0f, 0.0f, 0, NULL, false, NULL, false);
+ }
+ 
+ bool pl_render_image_mix_response(pl_renderer rr, const struct pl_frame_mix *images,
+@@ -5228,7 +5299,7 @@ bool pl_render_image_mix_response(pl_renderer rr, const struct pl_frame_mix *ima
+                              const struct pl_render_params *params,
+                              float previous_weight)
+ {
+-    return render_image_mix(rr, images, target, params, previous_weight, 0.0f, 0, NULL, 0);
++    return render_image_mix(rr, images, target, params, previous_weight, 0.0f, 0, NULL, false, NULL, false);
+ }
+ 
+ bool pl_render_image_mix_midpoint(pl_renderer rr, const struct pl_frame_mix *images,
+@@ -5240,7 +5311,7 @@ bool pl_render_image_mix_midpoint(pl_renderer rr, const struct pl_frame_mix *ima
+     if (midpoint_used)
+         *midpoint_used = false;
+     return render_image_mix(rr, images, target, params, previous_weight, midpoint_weight,
+-                            budget_ms, midpoint_used, 0);
++                            budget_ms, midpoint_used, false, (float[]){0, midpoint_weight, 0}, false);
+ }
+ 
+ bool pl_render_image_mix_transition(pl_renderer rr, const struct pl_frame_mix *images,
+@@ -5250,7 +5321,21 @@ bool pl_render_image_mix_transition(pl_renderer rr, const struct pl_frame_mix *i
+ {
+     if (used) *used = false;
+     return render_image_mix(rr, images, target, params, previous_weight, midpoint_weight,
+-                            budget_ms, used, five);
++                            budget_ms, used, five, five ?
++                            (float[]){0.3f*midpoint_weight, 0.4f*midpoint_weight, 0.3f*midpoint_weight} :
++                            (float[]){0, midpoint_weight, 0}, false);
++}
++
++bool pl_render_image_mix_steps(pl_renderer rr, const struct pl_frame_mix *images,
++                               const struct pl_frame *target, const struct pl_render_params *params,
++                               float older, const float phases[3], bool quarters, bool forward,
++                               double budget_ms, bool *used)
++{
++    if (used) *used = false;
++    for (int i = 0; i < 3; i++)
++        if (!isfinite(phases[i]) || phases[i] < 0) return false;
++    return render_image_mix(rr, images, target, params, older, phases[0]+phases[1]+phases[2],
++                            budget_ms, used, quarters || phases[0]>0 || phases[2]>0, phases, forward);
+ }
+ 
+ void pl_frames_infer_mix(pl_renderer rr, const struct pl_frame_mix *mix,
