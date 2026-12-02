@@ -1,0 +1,45 @@
+From 83cb9e5793062170cdfad7f23bd0be6bdf8d9ad5 Mon Sep 17 00:00:00 2001
+From: Aaron <aaronmedeiros@gmail.com>
+Date: Tue, 1 Dec 2026 20:15:58 -0500
+Subject: [PATCH] Select optical flow algorithm and artifact fallback during
+ playback
+
+---
+ video/out/vo_gpu_next.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+index 8a63da8d0..73f2965a2 100644
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -300,6 +300,8 @@ struct gl_next_opts {
+     int motion_blur_strength;
+     int motion_blur_second;
+     int motion_blur_mode;
++    int motion_blur_algorithm;
++    bool motion_blur_fallback;
+     struct user_lut lut;
+     struct user_lut image_lut;
+     struct user_lut target_lut;
+@@ -376,6 +378,9 @@ const struct m_sub_options gl_next_conf = {
+         {"corner-rounding", OPT_FLOAT(corner_rounding), M_RANGE(0, 1)},
+         {"interpolation-preserve", OPT_BOOL(inter_preserve)},
+         {"motion-blur", OPT_INT(motion_blur_strength), M_RANGE(0, 100)},
++        {"motion-blur-algorithm", OPT_CHOICE(motion_blur_algorithm,
++            {"dis", PL_MOTION_DIS}, {"nvidia", PL_MOTION_NVIDIA}, {"rife", PL_MOTION_RIFE})},
++        {"motion-blur-fallback", OPT_BOOL(motion_blur_fallback)},
+         {"motion-blur-mode", OPT_CHOICE(motion_blur_mode,
+             {"single", 0}, {"two", 1}, {"smooth", 2}, {"decay", 3}, {"midhold", 4},
+             {"midtrail", 5}, {"midhalf", 6}, {"middecay", 7}, {"twomid", 8}, {"handoff", 9}, {"quarter", 10})},
+@@ -2885,6 +2890,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     bool cache_frame = will_redraw || frame->still || p->paused;
+     double motion_blur_hz = frame->vsync_interval > 0 ? 1 / frame->vsync_interval : 0;
+     double motion_blur_fps = frame->approx_duration > 0 ? 1 / frame->approx_duration : 0;
++    pl_motion_configure(p->rr, p->next_opts->motion_blur_algorithm,
++                        p->next_opts->motion_blur_fallback);
+     int mode = p->next_opts->motion_blur_mode;
+     bool double_rate = motion_blur_hz > 118 && motion_blur_hz < 122;
+     bool rate_ok = double_rate || (mode == 2 && motion_blur_hz > 59 && motion_blur_hz < 61);
+-- 
+2.54.0.windows.1
+

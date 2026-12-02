@@ -1,0 +1,550 @@
+From d25454e511ae748276c07eca81fffdecabb9bd7e Mon Sep 17 00:00:00 2001
+From: Aaron <aaronmedeiros@gmail.com>
+Date: Tue, 1 Dec 2026 20:15:57 -0500
+Subject: [PATCH] Select optical flow algorithm and artifact fallback during
+ playback
+
+---
+ src/include/libplacebo/renderer.h |   7 ++
+ src/motion_dis.h                  |  58 ++++++++--
+ src/motion_guide_types.h          |   2 +-
+ src/motion_lookahead.h            |  31 +++--
+ src/motion_midpoint.h             | 182 +++++++++++++++++++++++-------
+ src/renderer.c                    |  57 +++++++++-
+ 6 files changed, 271 insertions(+), 66 deletions(-)
+
+diff --git a/src/include/libplacebo/renderer.h b/src/include/libplacebo/renderer.h
+index 039c2d53..c16f9992 100644
+--- a/src/include/libplacebo/renderer.h
++++ b/src/include/libplacebo/renderer.h
+@@ -933,6 +933,13 @@ PL_API bool pl_render_image_mix_midpoint(pl_renderer rr, const struct pl_frame_m
+                                          float previous_weight, float midpoint_weight,
+                                          double budget_ms, bool *midpoint_used);
+ 
++enum pl_motion_algorithm {
++    PL_MOTION_DIS,
++    PL_MOTION_NVIDIA,
++    PL_MOTION_RIFE,
++};
++
++PL_API void pl_motion_configure(pl_renderer rr, enum pl_motion_algorithm algorithm, bool fallback);
+ PL_API void pl_motion_prefetch(pl_renderer rr, const struct pl_frame_mix *mix, int current, int width, int height);
+ PL_API bool pl_render_image_mix_transition(pl_renderer rr, const struct pl_frame_mix *images,
+                                           const struct pl_frame *target, const struct pl_render_params *params,
+diff --git a/src/motion_dis.h b/src/motion_dis.h
+index 19440eb5..8af9dbc6 100644
+--- a/src/motion_dis.h
++++ b/src/motion_dis.h
+@@ -10,30 +10,45 @@ struct motion_dis {
+     int (*submit)(void *, uint64_t, uint64_t, int, int, const uint8_t *, const uint8_t *);
+     int (*read)(void *, uint64_t, uint64_t, int, int, float *);
+     void (*destroy)(void *);
+-    bool tried;
++    int (*submit_rife)(void *, uint64_t, uint64_t, int, int, int, const uint8_t *, const uint8_t *);
++    int (*read_rife)(void *, uint64_t, uint64_t, int, int, int, uint16_t *);
++    int (*failed)(void *);
++    bool rife, rife_fallback, nvidia, tried;
+ };
+ 
+-static bool motion_dis_open(struct motion_dis *d)
++static bool motion_dis_load(struct motion_dis *d)
+ {
+-    if (d->tried)
+-        return d->context != NULL;
+-    d->tried = true;
+     wchar_t path[32768];
+     DWORD len = GetModuleFileNameW(NULL, path, 32768);
+     if (!len || len >= 32768)
+         return false;
+     wchar_t *name = wcsrchr(path, L'\\');
+-    const wchar_t helper[] = L"mpv-ht-motion-flow.dll";
+-    if (!name || name - path + 1 + sizeof(helper)/sizeof(*helper) > 32768)
++    const wchar_t *helper = d->rife ? L"mpv-ht-motion-rife.dll" :
++                            d->nvidia ? L"mpv-ht-motion-nvidia.dll" : L"mpv-ht-motion-flow.dll";
++    if (!name || name - path + 1 + (wcslen(helper)+1) > 32768)
+         return false;
+-    memcpy(name + 1, helper, sizeof(helper));
++    memcpy(name + 1, helper, (wcslen(helper)+1)*sizeof(*helper));
+     d->module = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+     if (!d->module)
+         return false;
++    if (d->rife) {
++        void *(*create_rife)(void) = (void *) GetProcAddress(d->module, d->rife_fallback ?
++            "motion_rife_create_fallback_v1" : "motion_rife_create_v1");
++        d->submit_rife = (void *) GetProcAddress(d->module, "motion_rife_submit_v1");
++        d->read_rife = (void *) GetProcAddress(d->module, "motion_rife_read_v1");
++        d->destroy = (void *) GetProcAddress(d->module, "motion_rife_destroy_v1");
++        if (create_rife && d->submit_rife && d->read_rife && d->destroy)
++            d->context = create_rife();
++        return d->context != NULL;
++    }
+     void *(*create)(void) = (void *) GetProcAddress(d->module, "motion_flow_create_v1");
+     d->submit = (void *) GetProcAddress(d->module, "motion_flow_submit_v1");
+     d->read = (void *) GetProcAddress(d->module, "motion_flow_read_v1");
+     d->destroy = (void *) GetProcAddress(d->module, "motion_flow_destroy_v1");
++    if (d->nvidia) {
++        d->failed = (void *) GetProcAddress(d->module, "motion_flow_failed_v1");
++        if (!d->failed) return false;
++    }
+     if (create && d->submit && d->read && d->destroy)
+         d->context = create();
+     return d->context != NULL;
+@@ -55,9 +70,32 @@ static void motion_dis_close(struct motion_dis *d)
+     if (d->module)
+         FreeLibrary(d->module);
+ }
++
++static bool motion_dis_open(struct motion_dis *d, pl_log log)
++{
++    if (!d->tried) {
++        d->tried = true;
++        if (motion_dis_load(d))
++            return true;
++        if (!d->nvidia && !d->rife)
++            return false;
++    } else if (!d->nvidia || !d->failed(d->context)) {
++        return d->context != NULL;
++    }
++
++    pl_msg(log, PL_LOG_WARN, "%s unavailable; switching to CPU DIS", d->rife ? "RIFE" : "NVIDIA optical flow");
++    motion_dis_close(d);
++    *d = (struct motion_dis) { .tried = true };
++    return motion_dis_load(d);
++}
+ #else
+-struct motion_dis { int unused; };
+-static bool motion_dis_open(struct motion_dis *d) { return false; }
++struct motion_dis {
++    bool rife, rife_fallback, nvidia;
++    void *context;
++    int (*submit_rife)(void *, uint64_t, uint64_t, int, int, int, const uint8_t *, const uint8_t *);
++    int (*read_rife)(void *, uint64_t, uint64_t, int, int, int, uint16_t *);
++};
++static bool motion_dis_open(struct motion_dis *d, pl_log log) { return false; }
+ static bool motion_dis_submit(struct motion_dis *d,uint64_t a,uint64_t b,int w,int h,const uint8_t *prev,const uint8_t *cur) { return false; }
+ static bool motion_dis_read(struct motion_dis *d,uint64_t a,uint64_t b,int w,int h,float *v) { return false; }
+ static void motion_dis_close(struct motion_dis *d) {}
+diff --git a/src/motion_guide_types.h b/src/motion_guide_types.h
+index b9bedc2c..cb1b64a0 100644
+--- a/src/motion_guide_types.h
++++ b/src/motion_guide_types.h
+@@ -9,5 +9,5 @@ struct motion_guide_sample {
+     uint64_t signature, id, preceding_submission;
+     pl_rect2df crop;
+     int rotation, w, h;
+-    bool pending, ready;
++    bool pending, ready, submitted_five;
+ };
+diff --git a/src/motion_lookahead.h b/src/motion_lookahead.h
+index 49c80a3f..e10c9f47 100644
+--- a/src/motion_lookahead.h
++++ b/src/motion_lookahead.h
+@@ -13,7 +13,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+             slot = g;
+     }
+     if (!slot) return NULL;
+-    size_t bytes=(size_t)w*h;
++    size_t bytes=(size_t)w*h*(rr->dis.rife ? 4 : 1);
+     if (!pl_buf_recreate(rr->gpu,&slot->buf,pl_buf_params(.size=bytes,.storable=true,
+             .host_readable=true,.host_read_poll=true,.memory_type=PL_BUF_MEM_DEVICE)))
+         return NULL;
+@@ -23,7 +23,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+         slot->pixels=pixels; slot->bytes=bytes;
+     }
+     struct pl_frame source=*frame;
+-    bool direct=pl_color_system_is_ycbcr_like(source.repr.sys) && !source.rotation;
++    bool direct=!rr->dis.rife && pl_color_system_is_ycbcr_like(source.repr.sys) && !source.rotation;
+     int channel=0;
+     pl_tex input=NULL;
+     float scale=1.0f;
+@@ -78,7 +78,9 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+         .description="Motion guide readback",.input=PL_SHADER_SIG_NONE,.output=PL_SHADER_SIG_NONE,
+         .compute=true,.compute_group_size={8,8},.descriptors=desc,.num_descriptors=2,
+         .variables=vars,.num_variables=4,
+-        .body=direct ?
++        .body=rr->dis.rife ?
++            "ivec2 q=ivec2(gl_GlobalInvocationID.xy); if(all(lessThan(q,dims)))"
++            "packedGray[q.y*dims.x+q.x]=packUnorm4x8(texelFetch(guideIn,q,0));" : direct ?
+             "ivec2 q=ivec2(gl_GlobalInvocationID.xy); if(q.x<dims.x/4 && q.y<dims.y){ vec4 g;"
+             "for(int i=0;i<4;i++){vec2 p=vec2(q.x*4+i,q.y)+.5;float v=0.;"
+             "for(int y=-1;y<=1;y+=2)for(int x=-1;x<=1;x+=2)v+=textureLod(guideIn,"
+@@ -87,7 +89,7 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+             "ivec2 q=ivec2(gl_GlobalInvocationID.xy);if(q.x<dims.x/4 && q.y<dims.y){vec4 g;for(int i=0;i<4;i++)"
+             "g[i]=dot(texelFetch(guideIn,ivec2(q.x*4+i,q.y),0).rgb,vec3(.299,.587,.114));"
+             "packedGray[q.y*(dims.x/4)+q.x]=packUnorm4x8(g);}"}) &&
+-        pl_dispatch_compute(rr->dp,pl_dispatch_compute_params(.shader=&sh,.dispatch_size={(w/4+7)/8,(h+7)/8,1}));
++        pl_dispatch_compute(rr->dp,pl_dispatch_compute_params(.shader=&sh,.dispatch_size={((rr->dis.rife ? w : w/4)+7)/8,(h+7)/8,1}));
+     if (direct && source.release) source.release(rr->gpu,&source);
+     if (!ok) {pl_dispatch_abort(rr->dp,&sh); return NULL;}
+     slot->id=++rr->motion_guide_sequence;slot->signature=signature;slot->crop=frame->crop;
+@@ -98,9 +100,17 @@ static struct motion_guide_sample *motion_source_guide(pl_renderer rr, const str
+ 
+ void pl_motion_prefetch(pl_renderer rr, const struct pl_frame_mix *mix, int current, int width,int height)
+ {
+-    if (current<0 || !width || !height || !motion_dis_open(&rr->dis)) return;
+-    int w=PL_CLAMP((MOTION_GUIDE_MAX*width/PL_MAX(width,height)) & ~3,16,MOTION_GUIDE_MAX);
+-    int h=PL_CLAMP(MOTION_GUIDE_MAX*height/PL_MAX(width,height),16,MOTION_GUIDE_MAX);
++    if (current<0 || !width || !height || !motion_dis_open(&rr->dis, rr->log)) return;
++    // Prefetch runs outside pl_render_image_mix. Its compute passes must not
++    // call the previous frame's info callback with an expired pass_state.
++    pl_dispatch_callback(rr->dp, NULL, NULL);
++    int limit = rr->dis.nvidia ? 960 : MOTION_GUIDE_MAX;
++    if (rr->dis.rife) {
++        const char *size = getenv("MPV_HT_RIFE_GUIDE");
++        limit = size && !strcmp(size, "960") ? 960 : size && !strcmp(size,"256") ? 256 : 512;
++    }
++    int w=PL_CLAMP((limit*width/PL_MAX(width,height)) & ~3,16,limit);
++    int h=PL_CLAMP(limit*height/PL_MAX(width,height),16,limit);
+     for (int i=0;i<MOTION_GUIDE_SLOTS;i++) {
+         struct motion_guide_sample *g=&rr->motion_guides[i];
+         if (g->pending && !pl_buf_poll(rr->gpu,g->buf,0)) {
+@@ -111,10 +121,13 @@ void pl_motion_prefetch(pl_renderer rr, const struct pl_frame_mix *mix, int curr
+     struct motion_guide_sample *old=NULL;
+     for (int i=current;i<mix->num_frames;i++) {
+         struct motion_guide_sample *g=motion_source_guide(rr,mix->frames[i],mix->signatures[i],w,h);
+-        if (old && g && old->ready && g->ready && old->id != g->preceding_submission &&
++        if (old && g && old->ready && g->ready && (old->id != g->preceding_submission || (rr->dis.rife && g->submitted_five != rr->motion_five)) &&
+             !mix->frames[i]->scene_cut_tag &&
+-            motion_dis_submit(&rr->dis,old->id,g->id,w,h,old->pixels,g->pixels))
++            (rr->dis.rife ? rr->dis.submit_rife(rr->dis.context,old->id,g->id,w,h,rr->motion_five?3:1,old->pixels,g->pixels)
++                          : motion_dis_submit(&rr->dis,old->id,g->id,w,h,old->pixels,g->pixels))) {
+             g->preceding_submission=old->id;
++            g->submitted_five=rr->motion_five;
++        }
+         old=g;
+     }
+ }
+diff --git a/src/motion_midpoint.h b/src/motion_midpoint.h
+index facca8bc..a2fbee4f 100644
+--- a/src/motion_midpoint.h
++++ b/src/motion_midpoint.h
+@@ -10,6 +10,67 @@ static pl_shader motion_pass(pl_renderer rr, pl_tex target, const char *name)
+     return sh;
+ }
+ 
++// Score the better round trip and compare the two independently warped colors.
++static bool motion_prepare_rejection(pl_renderer rr, const struct cached_frame frames[2],
++                                     int gw, int gh, bool five)
++{
++    int mw = PL_MAX(1, 768 * gw / PL_MAX(gw, gh));
++    int mh = PL_MAX(1, 768 * gh / PL_MAX(gw, gh));
++    pl_fmt fmt = pl_find_fmt(rr->gpu, PL_FMT_UNORM, 1, 8, 8,
++                             PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
++    if (!fmt) fmt = rr->motion_midpoint->params.format;
++    if (!pl_tex_recreate(rr->gpu, &rr->motion_reject, pl_tex_params(
++            .w=mw, .h=mh, .format=fmt, .renderable=true, .sampleable=true)))
++        return false;
++
++    pl_shader sh = motion_pass(rr, rr->motion_reject, "Motion interpolation artifact mask");
++    ident_t uv, flow = sh_bind(sh, rr->motion_warp, PL_TEX_ADDRESS_CLAMP,
++                               PL_TEX_SAMPLE_LINEAR, "warp", NULL, &uv, NULL);
++    ident_t ends[2];
++    for (int i=0; i<2; i++)
++        ends[i] = sh_bind(sh, frames[i].tex, PL_TEX_ADDRESS_CLAMP, PL_TEX_SAMPLE_LINEAR,
++                          "endpoint", NULL, NULL, NULL);
++    GLSL("vec4 color; {vec2 uv="$"; float y=clamp(uv.y,"$","$"); float reject=0.0;\n",
++         uv, SH_FLOAT(0.5f/gh), SH_FLOAT(1.0f-0.5f/gh));
++    int phases = five ? 3 : 1;
++    for (int phase=0; phase<phases; phase++) {
++        GLSL("{vec3 rgb[2]; float flowBad=1.0;\n");
++        for (int i=0; i<2; i++) {
++            GLSL("{vec4 m=textureLod("$",vec2(uv.x,(y+%f)*%f),0.0);\n"
++                 "flowBad=min(flowBad,m.a);vec3 v=textureLod("$",uv+m.xy,0.0).rgb;\n",
++                 flow, (double)(phase*2+i), 0.5/phases, ends[i]);
++            // A bounded perceptual comparison also works above reference white.
++            if (frames[i].color.transfer == PL_COLOR_TRC_LINEAR)
++                GLSL("v=pow(max(v,vec3(0.0))/(1.0+abs(v)),vec3(1.0/3.0));\n");
++            GLSL("rgb[%d]=v;}\n", i);
++        }
++        GLSL("vec3 diff=abs(rgb[0]-rgb[1]); float photoBad=smoothstep(0.06,0.22,"
++             "max(diff.r,max(diff.g,diff.b))); reject=max(reject,1.0-(1.0-flowBad)*(1.0-photoBad));}\n");
++    }
++    GLSL("color=vec4(reject); }\n");
++    return pl_dispatch_finish(rr->dp, pl_dispatch_params(
++        .shader=&sh, .target=rr->motion_reject, .timer=rr->motion_timer[1]));
++}
++
++// The worker places the pooled RIFE mask in the first forward tile's alpha.
++static bool motion_unpack_rife_mask(pl_renderer rr, int gw, int gh, int phases)
++{
++    pl_fmt fmt = pl_find_fmt(rr->gpu, PL_FMT_UNORM, 1, 8, 8,
++                             PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
++    if (!fmt) fmt = rr->motion_midpoint->params.format;
++    if (!pl_tex_recreate(rr->gpu, &rr->motion_reject, pl_tex_params(
++            .w=PL_MAX(1,gw/2), .h=PL_MAX(1,gh/2), .format=fmt, .renderable=true, .sampleable=true)))
++        return false;
++    pl_shader sh = motion_pass(rr, rr->motion_reject, "RIFE time-reversal artifact mask");
++    ident_t pos, atlas = sh_bind(sh, rr->motion_warp, PL_TEX_ADDRESS_CLAMP,
++                                 PL_TEX_SAMPLE_LINEAR, "rife_atlas", NULL, &pos, NULL);
++    GLSL("vec4 color; { vec2 uv="$"; uv.y=clamp(uv.y,"$","$")*%f;"
++         "color=vec4(textureLod("$",uv,0.0).a); }\n", pos,
++         SH_FLOAT(0.5f/gh), SH_FLOAT(1.0f-0.5f/gh), 0.5/phases, atlas);
++    return pl_dispatch_finish(rr->dp, pl_dispatch_params(
++        .shader=&sh, .target=rr->motion_reject, .timer=rr->motion_timer[1]));
++}
++
+ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame frames[2],
+                                     struct pl_color_space linear, double budget_ms, bool five)
+ {
+@@ -69,53 +130,87 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
+     if (!fmt || !(frames[0].tex->params.format->caps & PL_FMT_CAP_LINEAR) ||
+                 !(frames[1].tex->params.format->caps & PL_FMT_CAP_LINEAR))
+         return false;
+-    pl_fmt vectors=pl_find_fmt(rr->gpu,PL_FMT_FLOAT,4,32,32,PL_FMT_CAP_LINEAR);
+-    if (!vectors || !pl_tex_recreate(rr->gpu,&rr->motion_flow,pl_tex_params(
+-            .w=gw,.h=gh,.format=vectors,.sampleable=true,.host_writable=true)) ||
+-        !pl_tex_recreate(rr->gpu,&rr->motion_midpoint,pl_tex_params(
+-            .w=w,.h=h,.format=fmt,.renderable=true,.sampleable=true)))
++    if (!pl_tex_recreate(rr->gpu, &rr->motion_midpoint, pl_tex_params(
++            .w=w, .h=h, .format=fmt, .renderable=true, .sampleable=true)))
+         return false;
+     pl_shader sh;
+     ident_t uv;
+-    size_t pixels = (size_t)gw * gh;
+-    if (pixels > rr->dis_capacity) {
+-        float *v = realloc(rr->dis_vectors,pixels * 4 * sizeof(float));
+-        if (!v) return false;
+-        rr->dis_vectors=v; rr->dis_capacity=pixels;
+-    }
+-    if (!motion_dis_read(&rr->dis,guide_ids[0],guide_ids[1],gw,gh,rr->dis_vectors))
+-        return false;
+-    // Explicitly stage the copy on buffer-transfer backends. Importing a
+-    // CPU pointer can wait for the presentation queue before releasing it.
+-    bool uploaded;
+-    if (rr->gpu->limits.buf_transfer) {
+-        pl_buf staging=pl_buf_create(rr->gpu,pl_buf_params(
+-            .size=pixels*4*sizeof(float), .initial_data=rr->dis_vectors,
+-            .memory_type=PL_BUF_MEM_HOST));
+-        uploaded=staging && pl_tex_upload(rr->gpu,pl_tex_transfer_params(.tex=rr->motion_flow,.buf=staging));
+-        pl_buf_destroy(rr->gpu,&staging);
++    if (rr->dis.rife) {
++        int phases = five ? 3 : 1;
++        // Direct backward sampling offsets and visibility for each endpoint.
++        // Keep HDR pixels in the original full-resolution display-linear mix.
++        pl_fmt field = pl_find_fmt(rr->gpu, PL_FMT_FLOAT, 4, 16, 16, PL_FMT_CAP_LINEAR);
++        size_t bytes = (size_t)gw*gh*phases*2*4*sizeof(uint16_t);
++        if (!field || !pl_tex_recreate(rr->gpu, &rr->motion_warp, pl_tex_params(
++                .w=gw, .h=gh*phases*2, .format=field, .sampleable=true, .host_writable=true)))
++            return false;
++        if (rr->dis_capacity < bytes/sizeof(float)) {
++            void *storage = realloc(rr->dis_vectors, bytes);
++            if (!storage) return false;
++            rr->dis_vectors = storage;
++            rr->dis_capacity = bytes/sizeof(float);
++        }
++        bool ready = rr->dis.read_rife(rr->dis.context,guide_ids[0],guide_ids[1],gw,gh,phases,(uint16_t *)rr->dis_vectors);
++        PL_DEBUG(rr, "RIFE pair %d phases %dx%d ready=%d", phases, gw, gh, ready);
++        if (!ready) return false;
++        bool ok;
++        if (rr->gpu->limits.buf_transfer) {
++            pl_buf stage=pl_buf_create(rr->gpu,pl_buf_params(.size=bytes,.initial_data=rr->dis_vectors,.memory_type=PL_BUF_MEM_HOST));
++            ok=stage && pl_tex_upload(rr->gpu,pl_tex_transfer_params(.tex=rr->motion_warp,.buf=stage));
++            pl_buf_destroy(rr->gpu,&stage);
++        } else {
++            ok=pl_tex_upload(rr->gpu,pl_tex_transfer_params(.tex=rr->motion_warp,.ptr=rr->dis_vectors));
++        }
++        if (!ok || (rr->dis.rife_fallback && !motion_unpack_rife_mask(rr, gw, gh, phases)))
++            return false;
+     } else {
+-        uploaded=pl_tex_upload(rr->gpu,pl_tex_transfer_params(.tex=rr->motion_flow,.ptr=rr->dis_vectors));
+-    }
+-    if (!uploaded) return false;
++        pl_fmt vectors=pl_find_fmt(rr->gpu,PL_FMT_FLOAT,4,32,32,PL_FMT_CAP_LINEAR);
++        if (!vectors || !pl_tex_recreate(rr->gpu,&rr->motion_flow,pl_tex_params(
++                .w=gw,.h=gh,.format=vectors,.sampleable=true,.host_writable=true)))
++            return false;
++        size_t pixels = (size_t)gw * gh;
++        if (pixels > rr->dis_capacity) {
++            float *v = realloc(rr->dis_vectors,pixels * 4 * sizeof(float));
++            if (!v) return false;
++            rr->dis_vectors=v; rr->dis_capacity=pixels;
++        }
++        if (!motion_dis_read(&rr->dis,guide_ids[0],guide_ids[1],gw,gh,rr->dis_vectors))
++            return false;
++        // Explicitly stage the copy on buffer-transfer backends. Importing a
++        // CPU pointer can wait for the presentation queue before releasing it.
++        bool uploaded;
++        if (rr->gpu->limits.buf_transfer) {
++            pl_buf staging=pl_buf_create(rr->gpu,pl_buf_params(
++                .size=pixels*4*sizeof(float), .initial_data=rr->dis_vectors,
++                .memory_type=PL_BUF_MEM_HOST));
++            uploaded=staging && pl_tex_upload(rr->gpu,pl_tex_transfer_params(.tex=rr->motion_flow,.buf=staging));
++            pl_buf_destroy(rr->gpu,&staging);
++        } else {
++            uploaded=pl_tex_upload(rr->gpu,pl_tex_transfer_params(.tex=rr->motion_flow,.ptr=rr->dis_vectors));
++        }
++        if (!uploaded) return false;
+ 
+-    // Resolve inverse positions on the optical-flow grid. Pack both directions
+-    // and all requested times vertically into one texture and one dispatch.
+-    struct pl_tex_params warp = {.w=gw, .h=gh*(five?6:2), .format=fmt, .renderable=true, .sampleable=true};
+-    if (!pl_tex_recreate(rr->gpu, &rr->motion_warp, &warp))
+-        return false;
+-    sh = motion_pass(rr, rr->motion_warp, "Resolve bidirectional dense flow");
+-    ident_t field = sh_bind(sh, rr->motion_flow, PL_TEX_ADDRESS_CLAMP,
+-                            PL_TEX_SAMPLE_LINEAR, "dense_field", NULL, &uv, NULL);
+-    GLSL("vec4 color; { vec2 uv="$"; float row=uv.y*%f; int tile=int(row); uv.y=fract(row);\n"
+-         "bool back=(tile&1)!=0; float t=%s; if(back)t=1.0-t;\n"
+-         "vec2 px=vec2("$","$"); vec4 f=textureLod("$",uv,0.0); vec2 d=back?f.ba:f.rg;\n"
+-         "for(int k=0;k<4;k++){ f=textureLod("$",uv-t*d*px,0.0); d=back?f.ba:f.rg; }\n"
+-         "vec2 src=uv-t*d*px; f=textureLod("$",uv+(1.0-t)*d*px,0.0); vec2 err=d+(back?f.rg:f.ba);\n"
+-         "float valid=all(greaterThanEqual(src,vec2(0))) && all(lessThanEqual(src,vec2(1)))?1.0:0.002;\n"
+-         "color=vec4(-t*d*px,valid/(0.25+dot(err,err)),1.0); }\n",
+-         uv, five?6.0:2.0, five?"0.25*float(1+tile/2)":"0.5",SH_FLOAT(1.0f/gw),SH_FLOAT(1.0f/gh),field,field,field);
+-    if (!pl_dispatch_finish(rr->dp, pl_dispatch_params(.shader=&sh,.target=rr->motion_warp)))
++        // Resolve inverse positions on the optical-flow grid. Pack both directions
++        // and all requested times vertically into one texture and one dispatch.
++        struct pl_tex_params warp = {.w=gw, .h=gh*(five?6:2), .format=fmt, .renderable=true, .sampleable=true};
++        if (!pl_tex_recreate(rr->gpu, &rr->motion_warp, &warp))
++            return false;
++        sh = motion_pass(rr, rr->motion_warp, "Resolve bidirectional dense flow");
++        ident_t field = sh_bind(sh, rr->motion_flow, PL_TEX_ADDRESS_CLAMP,
++                                PL_TEX_SAMPLE_LINEAR, "dense_field", NULL, &uv, NULL);
++        GLSL("vec4 color; { vec2 uv="$"; float row=uv.y*%f; int tile=int(row); uv.y=fract(row);\n"
++             "bool back=(tile&1)!=0; float t=%s; if(back)t=1.0-t;\n"
++             "vec2 px=vec2("$","$"); vec4 f=textureLod("$",uv,0.0); vec2 d=back?f.ba:f.rg;\n"
++             "for(int k=0;k<4;k++){ f=textureLod("$",uv-t*d*px,0.0); d=back?f.ba:f.rg; }\n"
++             "vec2 src=uv-t*d*px; f=textureLod("$",uv+(1.0-t)*d*px,0.0); vec2 err=d+(back?f.rg:f.ba);\n"
++             "float valid=all(greaterThanEqual(src,vec2(0))) && all(lessThanEqual(src,vec2(1)))?1.0:0.002;\n"
++             "float reject=valid<1.0 ? 1.0 : smoothstep(1.0,4.0,length(err)*%f);\n"
++             "color=vec4(-t*d*px,valid/(0.25+dot(err,err)),reject); }\n",
++             uv, five?6.0:2.0, five?"0.25*float(1+tile/2)":"0.5",SH_FLOAT(1.0f/gw),SH_FLOAT(1.0f/gh),field,field,field,768.0/PL_MAX(gw,gh));
++        if (!pl_dispatch_finish(rr->dp, pl_dispatch_params(.shader=&sh,.target=rr->motion_warp)))
++            return false;
++    }
++    if (rr->flow_fallback && !rr->dis.rife && !motion_prepare_rejection(rr, frames, gw, gh, five))
+         return false;
+     sh = motion_pass(rr, rr->motion_midpoint, "Warp in display-linear light");
+     ident_t flow = sh_bind(sh, rr->motion_warp, PL_TEX_ADDRESS_CLAMP,
+@@ -128,7 +223,7 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
+     for (int phase = five ? 1 : 2; phase <= (five ? 3 : 2); phase++) {
+         float t = 0.25f * phase;
+         float share = five ? (phase == 2 ? 0.4f : 0.3f) : 1.0f;
+-        GLSL("{ vec2 pos[2]; vec2 weights=vec2(%f,%f);\n", 1.0-t, (double)t);
++        GLSL("{ vec2 pos[2]; vec2 weights=vec2(%f,%f);\n", rr->dis.rife ? 1.0 : 1.0-t, rr->dis.rife ? 1.0 : (double)t);
+         GLSL("float localY=clamp(uv.y,"$","$");\n", SH_FLOAT(0.5f/gh),SH_FLOAT(1.0f-0.5f/gh));
+         for (int i=0;i<2;i++) {
+             int row=(five?(phase-1)*2:0)+i;
+@@ -154,5 +249,6 @@ static bool motion_prepare_midpoint(pl_renderer rr, const struct cached_frame fr
+     rr->motion_pair_ready = pl_dispatch_finish(rr->dp, pl_dispatch_params(
+         .shader=&sh, .target=rr->motion_midpoint, .timer=rr->motion_timer[2]));
+ 
++    PL_DEBUG(rr, "Motion pair presented-ready: %s phases=%d ready=%d", rr->dis.rife_fallback ? "RIFE+fallback" : rr->dis.rife ? "RIFE" : rr->dis.nvidia ? "NVIDIA" : "DIS", five?3:1, rr->motion_pair_ready);
+     return rr->motion_pair_ready;
+ }
+diff --git a/src/renderer.c b/src/renderer.c
+index da21cb3d..05600053 100644
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -102,7 +102,9 @@ struct pl_renderer_t {
+     PL_ARRAY(struct cached_frame) frames;
+     PL_ARRAY(pl_tex) frame_fbos;
+     pl_tex motion_blur_cut_tex;
+-    pl_tex motion_flow, motion_midpoint, motion_warp;
++    pl_tex motion_flow, motion_midpoint, motion_warp, motion_reject;
++    enum pl_motion_algorithm motion_algorithm;
++    bool flow_fallback;
+     pl_timer motion_timer[3];
+     uint64_t motion_pair[2];
+     bool motion_pair_seen, motion_pair_ready, motion_timers_initialized;
+@@ -207,6 +209,7 @@ void pl_renderer_destroy(pl_renderer *p_rr)
+         free(rr->motion_guides[i].pixels);
+     }
+     free(rr->dis_vectors);
++    pl_tex_destroy(rr->gpu, &rr->motion_reject);
+     pl_tex_destroy(rr->gpu, &rr->motion_warp);
+     pl_tex_destroy(rr->gpu, &rr->motion_flow);
+     pl_tex_destroy(rr->gpu, &rr->motion_midpoint);
+@@ -4708,6 +4711,31 @@ static struct params_info render_params_info(const struct pl_render_params *para
+     return info;
+ }
+ 
++void pl_motion_configure(pl_renderer rr, enum pl_motion_algorithm algorithm, bool fallback)
++{
++    if (rr->motion_algorithm == algorithm && rr->flow_fallback == fallback)
++        return;
++
++    motion_dis_close(&rr->dis);
++    rr->motion_algorithm = algorithm;
++    rr->flow_fallback = fallback;
++    rr->dis = (struct motion_dis) {
++        .nvidia = algorithm == PL_MOTION_NVIDIA,
++        .rife = algorithm == PL_MOTION_RIFE,
++        .rife_fallback = algorithm == PL_MOTION_RIFE && fallback,
++    };
++    rr->motion_pair_seen = rr->motion_pair_ready = false;
++    rr->motion_cooldown = 0;
++    free(rr->dis_vectors);
++    rr->dis_vectors = NULL;
++    rr->dis_capacity = 0;
++    for (int i = 0; i < MOTION_GUIDE_SLOTS; i++) {
++        // Pending readbacks retain their buffer until the fence signals.
++        rr->motion_guides[i].id = rr->motion_guides[i].preceding_submission = 0;
++        rr->motion_guides[i].ready = false;
++    }
++}
++
+ #include "motion_lookahead.h"
+ #include "motion_midpoint.h"
+ 
+@@ -5078,6 +5106,7 @@ inter_pass_error:
+     }
+ 
+     if (midpoint_weight > 0) {
++        PL_DEBUG(rr, "Motion interpolation requested");
+         if (!motion_blur_guard)
+             goto fallback;
+         if (!motion_prepare_midpoint(rr, frames, target->color, budget_ms, five)) {
+@@ -5121,11 +5150,28 @@ inter_pass_error:
+         GLSL("float motion_blur_cut = textureLod("$", vec2(0.5), 0.0).r;\n", mask);
+     }
+ 
++    bool use_reject = midpoint_weight > 0 &&
++                      (rr->dis.rife ? rr->dis.rife_fallback : rr->flow_fallback);
++    if (use_reject && rr->dis.rife) {
++        ident_t pos, mask = sh_bind(sh, rr->motion_reject, PL_TEX_ADDRESS_CLAMP,
++                                    PL_TEX_SAMPLE_LINEAR, "rife_reject", NULL, &pos, NULL);
++        GLSL("float reject=textureLod("$","$",0.0).r;\n", mask, pos);
++    } else if (use_reject) {
++        // Four bilinear samples soften the mask boundary over three mask texels.
++        ident_t pos, mask = sh_bind(sh, rr->motion_reject, PL_TEX_ADDRESS_CLAMP,
++                                    PL_TEX_SAMPLE_LINEAR, "motion_reject", NULL, &pos, NULL);
++        GLSL("vec2 stepUV=vec2("$","$"); vec2 maskUV="$";\n"
++             "float reject=0.25*(textureLod("$",maskUV+stepUV,0.0).r+"
++             "textureLod("$",maskUV-stepUV,0.0).r+textureLod("$",maskUV+vec2(stepUV.x,-stepUV.y),0.0).r+"
++             "textureLod("$",maskUV+vec2(-stepUV.x,stepUV.y),0.0).r);\n",
++             SH_FLOAT(0.42f/rr->motion_reject->params.w), SH_FLOAT(0.42f/rr->motion_reject->params.h),
++             pos, mask, mask, mask, mask);
++    }
+     if (midpoint_weight > 0) {
+         ident_t pos, mid = sh_bind(sh, rr->motion_midpoint, PL_TEX_ADDRESS_CLAMP,
+                                    PL_TEX_SAMPLE_NEAREST, "midpoint", NULL, &pos, NULL);
+-        GLSL("mix_color += (1.0 - motion_blur_cut) * "$" * textureLod("$", "$", 0.0);\n",
+-             SH_FLOAT_DYN(midpoint_weight), mid, pos);
++        GLSL("mix_color += (1.0 - motion_blur_cut) * %s * "$" * textureLod("$", "$", 0.0);\n",
++             use_reject ? "(1.0-reject)" : "1.0", SH_FLOAT_DYN(midpoint_weight), mid, pos);
+     }
+     int comps = 0;
+     for (int i = 0; i < fidx; i++) {
+@@ -5161,6 +5207,9 @@ inter_pass_error:
+         if (mixing) {
+             float weight = weights[i] / wsum - (i == 1 ? midpoint_weight : 0.0f);
+             if (motion_blur_guard) {
++                if (use_reject)
++                    GLSL("mix_color += (1.0-motion_blur_cut)*reject*"$"*color;\n",
++                         SH_FLOAT_DYN(0.5f * midpoint_weight));
+                 GLSL("mix_color += mix("$", "$", motion_blur_cut) * color; \n",
+                      SH_FLOAT_DYN(weight), SH_FLOAT(images->frames[i] == refimg ? 1.0f : 0.0f));
+             } else {
+@@ -5198,6 +5247,8 @@ inter_pass_error:
+     if (!pass_output_target(&pass))
+         goto fallback;
+ 
++    if (midpoint_used && midpoint_weight > 0)
++        PL_DEBUG(rr, "Motion interpolation rendered");
+     if (midpoint_used)
+         *midpoint_used = midpoint_weight > 0;
+     pass_uninit(&pass);
+-- 
+2.54.0.windows.1
+
