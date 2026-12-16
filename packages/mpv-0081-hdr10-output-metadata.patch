@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000081 Mon Sep 17 00:00:00 2001
+From: mpv-ht <mpv-ht@local>
+Date: Tue, 15 Dec 2026 23:40:00 -0500
+Subject: [PATCH] gpu-next: separate HDR10 output metadata from the render target
+
+Apply the override to the final display hint and its D3D11 recovery copy.
+Keep the source and the negotiated renderer peak independent of the
+display metadata. Allow a matching PQ signal to pass through unchanged
+while retaining peak measurements.
+
+---
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+index 8f64048385ddcda9643568f00a724158af1ef540..cbbfce2525164667bfc66ed268eaae7a2e839294 100644
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -321,6 +321,8 @@ struct gl_next_opts {
+     int target_hint;
+     int target_hint_mode;
+     bool target_hint_strict;
++    bool hdr_pq_passthrough;
++    int hdr10_metadata_peak;
+     int hdrdiag_swapchain_recreate_seq;
+     char **raw_opts;
+ };
+@@ -414,6 +416,8 @@ const struct m_sub_options gl_next_conf = {
+         {"target-colorspace-hint", OPT_CHOICE(target_hint, {"auto", -1}, {"no", 0}, {"yes", 1})},
+         {"target-colorspace-hint-mode", OPT_CHOICE(target_hint_mode, {"target", 0}, {"source", 1}, {"source-dynamic", 2})},
+         {"target-colorspace-hint-strict", OPT_BOOL(target_hint_strict)},
++        {"hdr-pq-passthrough", OPT_BOOL(hdr_pq_passthrough)},
++        {"hdr10-metadata-peak", OPT_INT(hdr10_metadata_peak), M_RANGE(0, 10000)},
+         {"gpu-hdrdiag-swapchain-recreate-seq",
+             OPT_INT(hdrdiag_swapchain_recreate_seq), M_RANGE(0, INT_MAX)},
+         // No `target-lut-type` because we don't support non-RGB targets
+@@ -3050,6 +3054,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+         target_ref_luma = get_ref_luma(p);
+     }
+     bool external_params = false;
++    bool override_metadata = false;
++    struct pl_hdr_metadata render_hdr = {0};
+     if (target_hint && frame->current) {
+         const struct pl_color_space *source = &frame->current->params.color;
+         const struct pl_color_space *target = &target_csp;
+@@ -3152,6 +3158,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+         // Update again after possible max_luma change
+         if (p->icc_profile)
+             hint = p->icc_profile->csp;
++
++        // Override the final presentation hint, including the one retained for
++        // D3D11 swapchain recovery. Leave source classification, peak detection,
++        // LUT setup and the target peak used for rendering independent.
++        int peak = p->next_opts->hdr10_metadata_peak;
++        override_metadata = peak > 0 && pl_color_space_is_hdr(source) &&
++                            pl_color_transfer_is_hdr(hint.transfer);
++        if (override_metadata) {
++            render_hdr = hint.hdr;
++            hint.hdr.max_luma = hint.hdr.max_cll = peak;
++            if (hint.hdr.max_fall > peak)
++                hint.hdr.max_fall = 0;
++        }
+         external_params = set_colorspace_hint(p, &hint);
+     } else if (!target_hint) {
+         if (!hint.hdr.min_luma)
+@@ -3183,6 +3202,13 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     pl_frame_from_swapchain(&target, &swframe);
+     if (external_params)
+         target.color = hint;
++    // A swapchain can echo the HDR10 payload as its framebuffer metadata.
++    // Undo only the three fields we overrode, retaining negotiated colorimetry.
++    if (override_metadata && pl_color_transfer_is_hdr(target.color.transfer)) {
++        target.color.hdr.max_luma = render_hdr.max_luma;
++        target.color.hdr.max_cll = render_hdr.max_cll;
++        target.color.hdr.max_fall = render_hdr.max_fall;
++    }
+     bool strict_sw_params = target_hint && p->next_opts->target_hint_strict;
+     apply_target_options(p, &target, hint.hdr.min_luma, strict_sw_params,
+                          target_ref_luma, &target_csp);
+@@ -3280,11 +3306,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     apply_crop(&target, p->dst, swframe.fbo->params.w, swframe.fbo->params.h);
+     update_tm_viz(&pars->color_map_params, &target);
+ 
+-    // Prefer libplacebo Softclip for real BT.2020-to-BT.709 conversion while
+-    // leaving explicit choices and every other automatic pairing unchanged.
++    // Signal-only PQ passthrough is opt-in. Keep real gamut/ICC conversions,
++    // HLG rendering and explicitly targeted tone mapping on their usual paths.
+     struct pl_color_map_params automatic_color_map;
+-    if (frame->current && use_auto_softclip(opts,
+-            frame->current->params.color, target.color)) {
++    if (frame->current && p->next_opts->hdr_pq_passthrough &&
++        !opts->target_peak && !explicit_target_gamut && !target.icc &&
++        frame->current->params.color.transfer == PL_COLOR_TRC_PQ &&
++        target.color.transfer == PL_COLOR_TRC_PQ &&
++        frame->current->params.color.primaries == target.color.primaries) {
++        automatic_color_map = *params.color_map_params;
++        automatic_color_map.pq_passthrough = true;
++        params.color_map_params = &automatic_color_map;
++    } else if (frame->current && use_auto_softclip(opts,
++                   frame->current->params.color, target.color)) {
+         automatic_color_map = *params.color_map_params;
+         automatic_color_map.gamut_mapping = &pl_gamut_map_softclip;
+         params.color_map_params = &automatic_color_map;

@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000042 Mon Sep 17 00:00:00 2001
+From: mpv-ht <mpv-ht@local>
+Date: Fri, 11 Dec 2026 12:00:00 -0500
+Subject: [PATCH] sampling: pass polar tile load bounds as uniforms
+
+On backends that round shared tile storage up to a bucket, the exact
+number of texels loaded can change with each crop. Keep the allocation
+constant and update the loop limits without compiling a new shader.
+
+---
+diff --git a/src/shaders/sampling.c b/src/shaders/sampling.c
+--- a/src/shaders/sampling.c
++++ b/src/shaders/sampling.c
+@@ -752,8 +752,9 @@
+ 
+         ident_t iw_c = sizew_c, ih_c = sizeh_c;
+         if (dynamic_size) {
+-            iw_c = sh_const_int(sh, "iw", iw);
+-            ih_c = sh_const_int(sh, "ih", ih);
++            // The shared tile is bucketed, but its populated extent can vary.
++            iw_c = sh_var_int(sh, "iw", iw, false);
++            ih_c = sh_var_int(sh, "ih", ih, false);
+         }
+ 
+         // Load all relevant texels into shmem
