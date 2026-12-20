@@ -1,15 +1,90 @@
 From bce22317b6c7ec73fbf3ffa8bfa803274f46df78 Mon Sep 17 00:00:00 2001
 From: mpv-ht development <mpv-ht@localhost>
 Date: Sat, 7 Nov 2026 16:52:05 -0500
-Subject: [PATCH] wasapi: retain the MTA for the audio-device notifier lifetime
+Subject: [PATCH] wasapi: retain the notifier MTA and guard delayed TrueHD startup
 
 A property query can create the notifier on a script thread. That thread may exit before command_uninit releases the notifier. Keep the MTA alive with a usage cookie, paired once during notifier destruction, instead of balancing thread-local COM initialization across different threads.
 
+Refresh the client before a delayed first TrueHD burst on a single video
+output. Preserve the exact carrier, endpoint, buffer size and queued audio.
+Use bounded start recovery if reacquiring the client fails.
+
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+index eaaff4ce0038cd076dfba0c49ac4953fb9d4ac54..52f1e51cbb34e123ec4f715fc30403237ae2030a 100644
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -61,6 +61,7 @@ enum {
+     // Initialize with music role.
+     AO_INIT_MEDIA_ROLE_MUSIC = 1 << 4,
+     AO_INIT_SECONDARY_PCM = 1 << 5,
++    AO_INIT_NO_START_REFRESH = 1 << 6, // paired clock or already recovering
+ };
+ 
+ struct ao_device_desc {
 diff --git a/audio/out/ao_wasapi.c b/audio/out/ao_wasapi.c
-index 1f00ec7ba52edc60233dfff6bae58f22bc4b9952..ee3db6770089f54dad5abf0dc0f6c2566d1d7385 100644
+index 1f00ec7ba52edc60233dfff6bae58f22bc4b9952..5f7cddc26ddc1c1e9152086171d269692078f509 100644
 --- a/audio/out/ao_wasapi.c
 +++ b/audio/out/ao_wasapi.c
-@@ -566,9 +566,13 @@ static bool audio_set_pause(struct ao *ao, bool paused)
+@@ -243,6 +243,10 @@ static DWORD __stdcall AudioThread(void *lpParameter)
+     state->init_ok = wasapi_thread_init(ao);
+     if (state->init_ok)
+         state->init_ok = dual_init(ao);
++    int64_t opened_ns = mp_time_ns();
++    bool first_start = state->init_ok && ao->format == AF_FORMAT_S_TRUEHD &&
++        !ao->stream_silence && !state->dual && state->pDevice &&
++        !(ao->init_flags & (AO_INIT_MEDIA_ROLE_MUSIC | AO_INIT_NO_START_REFRESH));
+     SetEvent(state->hInitDone);
+     if (!state->init_ok)
+         goto exit_label;
+@@ -258,6 +262,8 @@ static DWORD __stdcall AudioThread(void *lpParameter)
+         switch (WaitForMultipleObjects(state->dual ? 3 : 2, handles, FALSE,
+                                       state->dual ? 5 : INFINITE)) {
+         case WAIT_OBJECT_0:
++            if (first_start || !state->pAudioClient)
++                continue;
+             // fill twice on under-full buffer (see comment in thread_feed)
+             if (thread_feed(ao) && thread_feed(ao))
+                 MP_ERR(ao, "Unable to fill buffer fast enough\n");
+@@ -281,6 +287,25 @@ static DWORD __stdcall AudioThread(void *lpParameter)
+         mp_dispatch_queue_process(state->dispatch, 0);
+ 
+         int thread_state = atomic_load(&state->thread_state);
++        bool prime = first_start && (thread_state == WASAPI_THREAD_RESUME ||
++                                     thread_state == WASAPI_THREAD_UNPAUSE);
++        if (prime && state->pAudioClient) {
++            if (!wasapi_refresh_truehd(ao, mp_time_ns() - opened_ns))
++                ao_request_reload_failure(ao);
++            opened_ns = mp_time_ns();
++            // Stop, seek or pause may have arrived while reopening. Never
++            // consume a queued burst on behalf of a superseded start.
++            if (thread_state != atomic_load(&state->thread_state))
++                continue;
++            first_start = false;
++        }
++        // Keep serving dispatch and shutdown while bounded recovery is
++        // pending. A failed reopen leaves no client to feed, reset or stop.
++        if (!state->pAudioClient) {
++            if (thread_state == WASAPI_THREAD_SHUTDOWN)
++                goto exit_label;
++            continue;
++        }
+         switch (thread_state) {
+         case WASAPI_THREAD_FEED:
+             break;
+@@ -297,7 +322,11 @@ static DWORD __stdcall AudioThread(void *lpParameter)
+             thread_pause(ao);
+             break;
+         case WASAPI_THREAD_UNPAUSE:
+-            thread_unpause(ao);
++            // An early pause can supersede RESUME before it fills a buffer.
++            if (prime)
++                thread_resume(ao);
++            else
++                thread_unpause(ao);
+             break;
+         default:
+             MP_ERR(ao, "Unhandled thread state: %d\n", thread_state);
+@@ -566,9 +595,13 @@ static bool audio_set_pause(struct ao *ao, bool paused)
  
  static void hotplug_uninit(struct ao *ao)
  {
@@ -24,7 +99,7 @@ index 1f00ec7ba52edc60233dfff6bae58f22bc4b9952..ee3db6770089f54dad5abf0dc0f6c256
  }
  
  static int hotplug_init(struct ao *ao)
-@@ -576,8 +580,12 @@ static int hotplug_init(struct ao *ao)
+@@ -576,8 +609,12 @@ static int hotplug_init(struct ao *ao)
      MP_DBG(ao, "Hotplug init\n");
      struct wasapi_state *state = ao->priv;
      state->log = ao->log;
@@ -40,7 +115,7 @@ index 1f00ec7ba52edc60233dfff6bae58f22bc4b9952..ee3db6770089f54dad5abf0dc0f6c256
  
      return 0;
 diff --git a/audio/out/ao_wasapi.h b/audio/out/ao_wasapi.h
-index 4e7a808ca6e10a5f3f069bfdf87f1b0c2a0f4ffc..27c16f1585f274bdce5eb9f32f56ac62ca7320cd 100644
+index 4e7a808ca6e10a5f3f069bfdf87f1b0c2a0f4ffc..84fd42a908e72060dbf3d745ee3e64a8580dc10c 100644
 --- a/audio/out/ao_wasapi.h
 +++ b/audio/out/ao_wasapi.h
 @@ -105,6 +105,7 @@ typedef struct wasapi_state {
@@ -51,3 +126,137 @@ index 4e7a808ca6e10a5f3f069bfdf87f1b0c2a0f4ffc..27c16f1585f274bdce5eb9f32f56ac62
  } wasapi_state;
  
  char *mp_PKEY_to_str_buf(char *buf, size_t buf_size, const PROPERTYKEY *pkey);
+@@ -115,6 +116,7 @@ bstr wasapi_get_specified_device_string(struct ao *ao);
+ LPWSTR wasapi_find_deviceID(struct ao *ao);
+ 
+ bool wasapi_thread_init(struct ao *ao);
++bool wasapi_refresh_truehd(struct ao *ao, int64_t elapsed_ns);
+ void wasapi_thread_uninit(struct ao *ao);
+ 
+ #define EXIT_ON_ERROR(hres)  \
+diff --git a/audio/out/ao_wasapi_utils.c b/audio/out/ao_wasapi_utils.c
+index ae7234a02143df28a282d240a58f6a2237aed7ea..30a7cb564c30652e338754810be1ebb3f65a06e2 100644
+--- a/audio/out/ao_wasapi_utils.c
++++ b/audio/out/ao_wasapi_utils.c
+@@ -747,7 +747,6 @@ static HRESULT fix_format(struct ao *ao, bool align_hack)
+                                     &state->bufferFrameCount);
+     EXIT_ON_ERROR(hr);
+ 
+-    ao->device_buffer = state->bufferFrameCount;
+     bufferDuration = (REFERENCE_TIME) (0.5 +
+         (10000.0 * 1000 / state->format.Format.nSamplesPerSec
+          * state->bufferFrameCount));
+@@ -1013,6 +1012,17 @@ exit_label:
+     return deviceID;
+ }
+ 
++static bool activate_client(struct wasapi_state *state)
++{
++    MP_DBG(state, "Activating pAudioClient interface\n");
++    HRESULT hr = IMMDeviceActivator_Activate(state->pDevice, &IID_IAudioClient,
++                                             CLSCTX_INPROC_SERVER, NULL,
++                                             (void **)&state->pAudioClient);
++    if (FAILED(hr))
++        MP_ERR(state, "Error activating device: %s\n", mp_HRESULT_to_str(hr));
++    return SUCCEEDED(hr);
++}
++
+ bool wasapi_thread_init(struct ao *ao)
+ {
+     struct wasapi_state *state = ao->priv;
+@@ -1028,15 +1038,8 @@ retry:
+         if (!load_device(ao->log, &state->pDevice, state->deviceID))
+             return false;
+ 
+-        MP_DBG(ao, "Activating pAudioClient interface\n");
+-        hr = IMMDeviceActivator_Activate(state->pDevice, &IID_IAudioClient,
+-                                         CLSCTX_INPROC_SERVER, NULL,
+-                                         (void **)&state->pAudioClient);
+-        if (FAILED(hr)) {
+-            MP_FATAL(ao, "Error activating device: %s\n",
+-                     mp_HRESULT_to_str(hr));
++        if (!activate_client(state))
+             return false;
+-        }
+     } else {
+         MP_VERBOSE(ao, "Trying UWP wrapper.\n");
+ 
+@@ -1110,14 +1113,13 @@ retry:
+         retry_wait *= 10;
+         goto retry;
+     }
++    if (SUCCEEDED(hr))
++        ao->device_buffer = state->bufferFrameCount;
+     return SUCCEEDED(hr);
+ }
+ 
+-void wasapi_thread_uninit(struct ao *ao)
++static void release_client(struct wasapi_state *state)
+ {
+-    struct wasapi_state *state = ao->priv;
+-    MP_DBG(ao, "Thread shutdown\n");
+-
+     if (state->pAudioClient)
+         IAudioClient_Stop(state->pAudioClient);
+ 
+@@ -1127,9 +1129,42 @@ void wasapi_thread_uninit(struct ao *ao)
+     SAFE_RELEASE(state->pEndpointVolume);
+     SAFE_RELEASE(state->pSessionControl);
+     SAFE_RELEASE(state->pAudioClient);
+-    SAFE_RELEASE(state->pDevice);
+ #if !HAVE_UWP
+     SAFE_DESTROY(state->hTask, AvRevertMmThreadCharacteristics(state->hTask));
+ #endif
++}
++
++// Only on the very first start. A display switch or a late first audio PTS
++// can leave an exclusive HDMI stream idle long enough to lose its format
++// before the first MAT burst. Keep the pinned device and the entire AO queue.
++bool wasapi_refresh_truehd(struct ao *ao, int64_t elapsed_ns)
++{
++    struct wasapi_state *state = ao->priv;
++    if (elapsed_ns < MP_TIME_MS_TO_NS(500) ||
++        state->share_mode != AUDCLNT_SHAREMODE_EXCLUSIVE ||
++        !IsEqualGUID(&state->format.SubFormat, &KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_MLP))
++        return true;
++
++    MP_VERBOSE(ao, "Refreshing exclusive TrueHD before first buffer after %.0f ms idle\n",
++               MP_TIME_NS_TO_MS(elapsed_ns));
++    release_client(state);
++    ResetEvent(state->hWake);
++    // Reuse the negotiated wave format and exact aligned frame count. Never
++    // probe a different carrier or change the published AO buffer size here.
++    if (activate_client(state) && SUCCEEDED(fix_format(ao, true)) &&
++        state->bufferFrameCount == (UINT32)ao->device_buffer)
++        return true;
++
++    MP_ERR(ao, "Cannot restore the original TrueHD stream and buffer size\n");
++    release_client(state);
++    return false;
++}
++
++void wasapi_thread_uninit(struct ao *ao)
++{
++    struct wasapi_state *state = ao->priv;
++    MP_DBG(ao, "Thread shutdown\n");
++    release_client(state);
++    SAFE_RELEASE(state->pDevice);
+     MP_DBG(ao, "Thread uninit done\n");
+ }
+diff --git a/player/audio.c b/player/audio.c
+index 64e5326f4fbdbded652ef9237e287a26195d5f69..7008018ba36dbc04e40761cdce26869fb64db935 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -432,6 +432,12 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+     if (opts->audio_exclusive)
+         ao_flags |= AO_INIT_EXCLUSIVE;
+ 
++    // A recovery open is itself the fresh client. Never spend the remaining
++    // failure budget refreshing it or delay one half of a paired output.
++    if (mpctx->audio_failure_reloads ||
++        (opts->audio_pcm_device && opts->audio_pcm_device[0]))
++        ao_flags |= AO_INIT_NO_START_REFRESH;
++
+     if (af_fmt_is_pcm(out_format)) {
+         if (!opts->audio_output_channels.set ||
+             opts->audio_output_channels.auto_safe)
